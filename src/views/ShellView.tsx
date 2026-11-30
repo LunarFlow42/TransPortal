@@ -93,7 +93,10 @@ export const ShellView: React.FC = () => {
   const ocrTarget = useAppStore((state) => state.ocrTarget);
   const [autoInterval, setAutoInterval] = useState(2000);
   const startOcr = useAppStore((state) => state.startOcr);
-  const { status: ocrStatus } = useOcrStatus();
+  const { status: ocrStatus, error: ocrStatusError, loading: ocrStatusLoading, refresh: refreshOcrStatus } = useOcrStatus();
+  const ocrUnavailable = !ocrStatus?.engine.available;
+  const showCaptureTools = ocrStatus?.supported !== false;
+  const showMonitorTools = showCaptureTools && ocrStatus?.monitoring_supported !== false;
   const shortcuts = useShortcutStatus();
   const [dismissedShortcuts, setDismissedShortcuts] = useState('');
   const shortcutIssues = shortcuts.report?.ready
@@ -599,18 +602,20 @@ export const ShellView: React.FC = () => {
             </div>
           </div>
 
-          <p className="text-[11px] text-[var(--muted)]">
-            {t('shell.selectWordHintPrefix')}
-            {hotkeyParts.map((part, index) => (
-              <React.Fragment key={part}>
-                {index > 0 && ' + '}
-                <kbd className="rounded-[4px] border border-[var(--stroke)] bg-[var(--surface-2)] px-1 py-0.5 font-mono text-[10px] text-[var(--text)]">
-                  {part}
-                </kbd>
-              </React.Fragment>
-            ))}{' '}
-            {t('shell.selectWordHintSuffix')}
-          </p>
+          {hotkey && (
+            <p className="text-[11px] text-[var(--muted)]">
+              {t('shell.selectWordHintPrefix')}
+              {hotkeyParts.map((part, index) => (
+                <React.Fragment key={part}>
+                  {index > 0 && ' + '}
+                  <kbd className="rounded-[4px] border border-[var(--stroke)] bg-[var(--surface-2)] px-1 py-0.5 font-mono text-[10px] text-[var(--text)]">
+                    {part}
+                  </kbd>
+                </React.Fragment>
+              ))}{' '}
+              {t('shell.selectWordHintSuffix')}
+            </p>
+          )}
 
           {history.length > 0 && (
             <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 max-w-full">
@@ -633,81 +638,92 @@ export const ShellView: React.FC = () => {
             </div>
           )}
 
-          {ocrStatus && (
-            <div className="mt-3.5 flex flex-col gap-2 border-t border-[var(--stroke)] pt-3">
-              {ocrStatus.compositor_selection && <p className="text-[11px] text-[var(--muted)]">{t('shell.portalCaptureHint')}</p>}
-              {ocrStatus.supported && (
-                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  <span className="mr-0.5 text-[10px] font-semibold text-[var(--faint)]">{t('shell.ocrGroup')}</span>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    title={withKey(t('shell.ocrCardTip'), 'ocr_card')}
-                    disabled={!ocrStatus.engine.available}
-                    onClick={() => void startOcr('card')}
-                  >
-                    <Languages className="h-3.5 w-3.5" />{t('shell.ocrCard')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    title={withKey(t('shell.ocrPictureTip'), 'ocr_picture')}
-                    disabled={!ocrStatus.engine.available}
-                    onClick={() => void startOcr('picture')}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />{t('shell.ocrPicture')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    title={withKey(t('shell.ocrSearchTip'), 'ocr_search')}
-                    disabled={!ocrStatus.engine.available}
-                    onClick={() => void startOcr('search')}
-                  >
-                    <Search className="h-3.5 w-3.5" />{t('shell.ocrSearch')}
-                  </Button>
-                </div>
+          <div className="mt-3.5 flex flex-col gap-2 border-t border-[var(--stroke)] pt-3">
+            <div className={ocrStatusError ? 'flex items-center justify-center gap-2' : 'sr-only'}>
+              <span role="status" className="text-[11px] text-rose-400">{ocrStatusError}</span>
+              {ocrStatusError && (
+                <Button type="button" size="sm" disabled={ocrStatusLoading} onClick={() => void refreshOcrStatus()}>
+                  {t(ocrStatusLoading ? 'common.loading' : 'common.retry')}
+                </Button>
               )}
-
+            </div>
+            {!ocrStatus && !ocrStatusError && (
+              <p className="text-[11px] text-[var(--muted)]">{t('shell.ocrInitializing')}</p>
+            )}
+            {ocrStatus?.compositor_selection && <p className="text-[11px] text-[var(--muted)]">{t('shell.portalCaptureHint')}</p>}
+            {showCaptureTools && (
               <div className="flex flex-wrap items-center justify-center gap-1.5">
-                <span className="mr-0.5 text-[10px] font-semibold text-[var(--faint)]">{t('shell.extGroup')}</span>
+                <span className="mr-0.5 text-[10px] font-semibold text-[var(--faint)]">{t('shell.ocrGroup')}</span>
                 <Button
                   size="sm"
-                  title={t('shell.openImageTip')}
-                  disabled={!ocrStatus.engine.available}
-                  onClick={() => void pickImage()}
+                  variant="primary"
+                  title={withKey(t('shell.ocrCardTip'), 'ocr_card')}
+                  disabled={ocrUnavailable}
+                  onClick={() => void startOcr('card')}
                 >
-                  <ImagePlus className="h-3.5 w-3.5" />{t('shell.openImage')}
+                  <Languages className="h-3.5 w-3.5" />{t('shell.ocrCard')}
                 </Button>
-                {ocrStatus.supported && ocrStatus.monitoring_supported !== false && (
-                  <>
-                    <Button
-                      size="sm"
-                      title={t('shell.autoMonitorTip')}
-                      disabled={!ocrStatus.engine.available}
-                      onClick={() => void useAppStore.getState().startAutoOcr(autoInterval)}
-                    >
-                      <Monitor className="h-3.5 w-3.5" />{t('shell.autoMonitor')}
-                    </Button>
-                    <Select
-                      size="xs"
-                      ariaLabel={t('shell.autoIntervalLabel')}
-                      value={String(autoInterval)}
-                      onChange={(val) => setAutoInterval(Number(val))}
-                      options={autoIntervalOptions}
-                      title={t('shell.autoIntervalTip')}
-                    />
-                    <Select
-                      size="xs"
-                      ariaLabel={t('shell.ocrTargetLabel')}
-                      value={ocrTarget}
-                      onChange={(val) => useAppStore.setState({ ocrTarget: val })}
-                      options={OCR_TARGET_OPTIONS}
-                      title={t('shell.ocrTargetLabel')}
-                    />
-                  </>
-                )}
+                <Button
+                  size="sm"
+                  title={withKey(t('shell.ocrPictureTip'), 'ocr_picture')}
+                  disabled={ocrUnavailable}
+                  onClick={() => void startOcr('picture')}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />{t('shell.ocrPicture')}
+                </Button>
+                <Button
+                  size="sm"
+                  title={withKey(t('shell.ocrSearchTip'), 'ocr_search')}
+                  disabled={ocrUnavailable}
+                  onClick={() => void startOcr('search')}
+                >
+                  <Search className="h-3.5 w-3.5" />{t('shell.ocrSearch')}
+                </Button>
               </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              <span className="mr-0.5 text-[10px] font-semibold text-[var(--faint)]">{t('shell.extGroup')}</span>
+              <Button
+                size="sm"
+                title={t('shell.openImageTip')}
+                disabled={ocrUnavailable}
+                onClick={() => void pickImage()}
+              >
+                <ImagePlus className="h-3.5 w-3.5" />{t('shell.openImage')}
+              </Button>
+              {showMonitorTools && (
+                <>
+                  <Button
+                    size="sm"
+                    title={t('shell.autoMonitorTip')}
+                    disabled={ocrUnavailable}
+                    onClick={() => void useAppStore.getState().startAutoOcr(autoInterval)}
+                  >
+                    <Monitor className="h-3.5 w-3.5" />{t('shell.autoMonitor')}
+                  </Button>
+                  <Select
+                    size="xs"
+                    ariaLabel={t('shell.autoIntervalLabel')}
+                    value={String(autoInterval)}
+                    onChange={(val) => setAutoInterval(Number(val))}
+                    options={autoIntervalOptions}
+                    disabled={ocrUnavailable}
+                    title={t('shell.autoIntervalTip')}
+                  />
+                  <Select
+                    size="xs"
+                    ariaLabel={t('shell.ocrTargetLabel')}
+                    value={ocrTarget}
+                    onChange={(val) => useAppStore.setState({ ocrTarget: val })}
+                    options={OCR_TARGET_OPTIONS}
+                    disabled={ocrUnavailable}
+                    title={t('shell.ocrTargetLabel')}
+                  />
+                </>
+              )}
             </div>
-          )}
+          </div>
 
           {capture?.error && (
             <p className="mt-2 text-[11px] text-rose-400">{capture.error}</p>

@@ -1,4 +1,5 @@
 let suppressedUntil = 0;
+const holds = new Set<symbol>();
 
 /**
  * Temporarily prevent the overlay from auto-hiding on blur.
@@ -11,7 +12,16 @@ export function suppressAutoHide(ms = 3000): void {
 }
 
 export function isAutoHideSuppressed(): boolean {
-  return Date.now() < suppressedUntil;
+  return holds.size > 0 || Date.now() < suppressedUntil;
+}
+
+/** Hold the overlay open until a native dialog or other long interaction finishes. */
+export function holdAutoHide(): () => void {
+  const hold = Symbol();
+  holds.add(hold);
+  return () => {
+    if (holds.delete(hold)) suppressAutoHide(300);
+  };
 }
 
 /**
