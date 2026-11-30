@@ -18,6 +18,8 @@ jobs:
   release-windows:
     name: Build & Release Windows (x86_64)
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag_name || github.ref_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,7 +47,21 @@ jobs:
           workspaces: src-tauri
 
       - name: Sync version from Git Tag
-        run: node scripts/sync-version.mjs ${{ github.event.inputs.tag_name || github.ref_name }}
+        run: node scripts/sync-version.mjs "$env:RELEASE_TAG"
+
+      - name: Read changelog for this release
+        id: changelog
+        shell: bash
+        run: |
+          tag=${RELEASE_TAG#refs/tags/}
+          awk -v heading="## v${tag#v}" '
+            { sub(/\r$/, "") }
+            /^## / { if (selected) exit; selected = ($0 == heading); next }
+            selected { print }
+          ' CHANGELOG.md > release-notes.md
+          if [[ -s release-notes.md ]]; then
+            echo 'body_path=release-notes.md' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build Windows release bundle
         run: pnpm build:release
@@ -62,4 +78,5 @@ jobs:
           fail_on_unmatched_files: false
           draft: false
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
-          generate_release_notes: true
+          body_path: ${{ steps.changelog.outputs.body_path }}
+          generate_release_notes: ${{ steps.changelog.outputs.body_path == '' }}
