@@ -1,14 +1,9 @@
-//! Official PP-OCRv6 small FP32 models on ONNX Runtime's CPU provider.
+//! Official PP-OCRv6 small FP32 models executed by the pure-Rust RTen engine.
 
 use super::assets::{OnnxAssets, manifest};
 use super::picture::OcrBlock;
 use super::ppocr::{PpOcrEngine as OcrLite, TextBlock};
 use super::{OcrEngine, OcrEngineInfo, OcrImage, OcrLanguage, RecognizedText};
-use ort::environment::Environment;
-use ort::ep::CPU;
-use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
-use std::ffi::CStr;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub const ENGINE_ID: &str = "onnx";
@@ -31,8 +26,6 @@ impl OnnxOcrEngine {
 
     fn load(&self) -> Result<OcrLite, String> {
         let directory = self.assets.resolve()?;
-        let runtime = self.assets.runtime()?;
-        let environment = init_runtime(&directory.join(&runtime.library))?;
         let models = &manifest().models;
         let paths: Vec<String> = models
             .iter()
@@ -48,13 +41,8 @@ impl OnnxOcrEngine {
         let dictionary_path = dictionary_path
             .to_str()
             .ok_or("OCR 字典路径无法编码为 Unicode")?;
-        ocr.init_models_v6(
-            &environment,
-            [&paths[0], &paths[1], &paths[2]],
-            dictionary_path,
-            cpu_session,
-        )
-        .map_err(|e| format!("ONNX 模型初始化失败：{e}"))?;
+        ocr.init_models_v6([&paths[0], &paths[1], &paths[2]], dictionary_path)
+            .map_err(|e| format!("ONNX 模型初始化失败：{e}"))?;
         Ok(ocr)
     }
 }
@@ -169,77 +157,6 @@ fn screen_rgb(image: OcrImage<'_>) -> Result<image::RgbImage, String> {
         image::imageops::invert(&mut rgb);
     }
     Ok(rgb)
-}
-
-fn cpu_session(builder: SessionBuilder) -> ort::Result<SessionBuilder> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
-        .unwrap_or(4);
-    Ok(builder
-        // ort rc.15 defaults SessionBuilder to MaxEfficiency via Auto EP
-        // (SessionOptionsSetEpSelectionPolicy). ONNX Runtime 1.22.0 has no
-        // OrtEpDevice registered in plain CPU builds and aborts/errors unless
-        // the policy is reset to Default.
-        .with_auto_device(AutoDevicePolicy::Default)?
-        .with_execution_providers([CPU::default().with_arena_allocator(false).build()])?
-        // rc.10's Level3 mapped to ORT_ENABLE_ALL; rc.15 names it All.
-        .with_optimization_level(GraphOptimizationLevel::All)?
-        .with_intra_threads(threads)?
-        .with_inter_threads(1)?
-        .with_parallel_execution(false)?
-        .with_memory_pattern(false)?
-        .with_config_entry("session.intra_op.allow_spinning", "0")?
-        .with_config_entry("session.inter_op.allow_spinning", "0")?)
-}
-
-/// Keep the preflight library loaded. Validate its entry point and ABI before
-/// calling `ort` APIs, which can panic on invalid pointers or API tables even
-/// in release builds using panic=abort.
-fn init_runtime(path: &Path) -> Result<Environment, String> {
-    static RUNTIME: Mutex<Option<libloading::Library>> = Mutex::new(None);
-    let mut runtime = RUNTIME
-        .lock()
-        .map_err(|_| "ONNX Runtime 状态不可用，请重启应用。")?;
-    if runtime.is_some() {
-        return crate::core::onnx_runtime::environment(path);
-    }
-    let path = path
-        .canonicalize()
-        .map_err(|e| format!("ONNX Runtime 路径无效：{e}"))?;
-    // SAFETY: the artifact's exact size/SHA-256 and platform were checked by
-    // OnnxAssets before loading this official, pinned runtime library.
-    let library = unsafe { libloading::Library::new(&path) }
-        .map_err(|e| format!("无法加载 ONNX Runtime，请检查系统运行库或重新安装 OCR 资源：{e}"))?;
-    // SAFETY: OrtGetApiBase is ONNX Runtime's documented C entry point. Verify
-    // the returned pointers and ABI version before any ort API can be called.
-    unsafe {
-        let getter: libloading::Symbol<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase> =
-            library
-                .get(b"OrtGetApiBase\0")
-                .map_err(|e| format!("ONNX Runtime API 不可用：{e}"))?;
-        let base = getter();
-        if base.is_null() {
-            return Err("ONNX Runtime 返回了空的 API 表".into());
-        }
-        let version = ((*base).GetVersionString)();
-        if version.is_null() {
-            return Err("无法读取 ONNX Runtime 版本".into());
-        }
-        let version = CStr::from_ptr(version)
-            .to_str()
-            .map_err(|e| e.to_string())?;
-        if version != manifest().runtime_version
-            || ((*base).GetApi)(ort::sys::ORT_API_VERSION).is_null()
-        {
-            return Err(format!(
-                "ONNX Runtime 版本不匹配：需要 {}，实际 {version}",
-                manifest().runtime_version
-            ));
-        }
-    }
-    let environment = crate::core::onnx_runtime::environment(&path)?;
-    *runtime = Some(library);
-    Ok(environment)
 }
 
 /// Detector contour order is not reading order. Sort rows top-to-bottom and

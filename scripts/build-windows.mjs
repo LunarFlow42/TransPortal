@@ -44,9 +44,9 @@ if (!targetCheck.stdout.includes('x86_64-pc-windows-msvc')) {
   run('rustup', ['target', 'add', 'x86_64-pc-windows-msvc']);
 }
 
-// 3. 准备 Windows 平台的 ONNX 离线资源包
-console.log('\n📦 Staging Windows ONNX runtime & model resources...');
-run('node', ['scripts/ocr/prepare.mjs', '--platform', 'windows-x86_64']);
+// 3. 准备纯 Rust OCR 离线模型资源包（与平台无关）
+console.log('\n📦 Staging PP-OCRv6 model resources...');
+run('node', ['scripts/ocr/prepare.mjs']);
 
 // 4. 构建前端静态资源
 console.log('\n🎨 Building frontend static bundle with Vite...');

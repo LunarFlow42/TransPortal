@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   Download,
   Trash2,
   Play,
+  Square,
   CheckCircle2,
   AlertCircle,
   Loader2,
@@ -11,231 +12,300 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useAppStore } from '../store/useAppStore';
 import { useTtsStatus } from '../hooks/useTts';
-import { HoverTipText } from './ui';
+import type { TtsEngine } from '../types';
+import { Button, HoverTipText, Select } from './ui';
+import { playPronunciation, stopPronunciation } from '../utils/audio';
 import { cn } from '../utils/cn';
+
+const DEFAULT_VOICE_IDS = ['af_heart', 'af_bella', 'am_adam', 'bf_emma', 'bm_george'] as const;
 
 export const TtsSettingsPanel: React.FC<{ disabled?: boolean }> = ({ disabled }) => {
   const { t } = useTranslation();
-  const { ttsEngine, setTtsEngine, ttsVoice, setTtsVoice, ttsSpeed, setTtsSpeed } = useAppStore();
-  const { status, error, loading, progress, install, deleteTts, previewVoice } = useTtsStatus();
-  const [isPlayingPreview, setIsPlayingPreview] = useState(false);
+  const engineGroupName = useId();
+  const speedInputId = useId();
 
-  const isInstalled = Boolean(status?.installed);
+  const {
+    ttsEngine,
+    setTtsEngine,
+    ttsVoice,
+    setTtsVoice,
+    ttsSpeed,
+    setTtsSpeed,
+  } = useAppStore();
+  const { status, error, loading, progress, install, deleteTts } = useTtsStatus();
+  const [preview, setPreview] = useState<'idle' | 'synthesizing' | 'playing'>('idle');
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const isInstalled = status?.installed;
   const isInstalling = Boolean(status?.installing || progress !== null);
 
-  const handleTest = () => {
-    setIsPlayingPreview(true);
-    previewVoice(ttsVoice, ttsSpeed);
-    setTimeout(() => setIsPlayingPreview(false), 2500);
+  const voiceOptions = useMemo(() => {
+    if (status?.voices && status.voices.length > 0) {
+      return status.voices.map((v) => ({
+        value: v.id,
+        label: t(`settings.tts.voices.${v.id}`, { defaultValue: v.label }),
+      }));
+    }
+    return DEFAULT_VOICE_IDS.map((id) => ({
+      value: id,
+      label: t(`settings.tts.voices.${id}`),
+    }));
+  }, [status?.voices, t]);
+
+  useEffect(() => {
+    setPreview('idle');
+    setPreviewError(null);
+    return stopPronunciation;
+  }, [ttsEngine, ttsVoice, ttsSpeed]);
+
+  const handleTogglePreview = () => {
+    if (preview !== 'idle') {
+      stopPronunciation();
+      setPreview('idle');
+      return;
+    }
+    setPreview('synthesizing');
+    setPreviewError(null);
+    const sampleText = 'Welcome to TransPortal, your local translation assistant.';
+    playPronunciation(
+      sampleText,
+      null,
+      () => setPreview('idle'),
+      {
+        voice: ttsVoice, speed: ttsSpeed,
+        onPlaying: () => setPreview('playing'),
+        onKokoroError: (reason) => {
+          setPreview('idle');
+          setPreviewError(t('settings.tts.previewFailed', { error: String(reason) }));
+        },
+      },
+    );
   };
 
-  const formatMb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  const formatMiB = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  const percent =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
+      : undefined;
 
   return (
     <div className={cn('flex flex-col gap-3', disabled && 'opacity-60 pointer-events-none')}>
-      {/* 引擎切换 */}
+      {/* 引擎切换 — 原生 radio 语义 + 统一玻璃分段样式 */}
       <div className="flex items-center justify-between gap-3 border-b border-[var(--stroke)] pb-2.5">
         <div className="flex items-center gap-1.5 text-[13px] font-medium">
-          <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+          <Sparkles aria-hidden="true" className="h-3.5 w-3.5 text-amber-400 shrink-0" />
           <HoverTipText
             text={t('settings.tts.engineTitle')}
             tip={t('settings.tts.engineDesc')}
             className="text-[13px] font-medium text-[var(--text)]"
           />
         </div>
-        <div className="flex items-center gap-1 rounded-[8px] bg-[var(--surface-muted)] p-1 text-[11px]">
-          <button
-            type="button"
-            onClick={() => setTtsEngine('kokoro_onnx')}
-            className={cn(
-              'rounded-[6px] px-2.5 py-1 font-medium transition-colors cursor-pointer',
-              ttsEngine === 'kokoro_onnx'
-                ? 'bg-[var(--accent-b)] text-white shadow-sm'
-                : 'text-[var(--faint)] hover:text-[var(--text)]',
-            )}
-          >
-            {t('settings.tts.engineKokoro')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setTtsEngine('web_speech')}
-            className={cn(
-              'rounded-[6px] px-2.5 py-1 font-medium transition-colors cursor-pointer',
-              ttsEngine === 'web_speech'
-                ? 'bg-[var(--accent-b)] text-white shadow-sm'
-                : 'text-[var(--faint)] hover:text-[var(--text)]',
-            )}
-          >
-            {t('settings.tts.engineWebSpeech')}
-          </button>
+        <div
+          role="radiogroup"
+          aria-label={t('settings.tts.engineTitle')}
+          className="inline-flex items-center gap-1 rounded-[var(--r-ctrl)] border border-[var(--stroke)] bg-[var(--surface-1)] p-0.5 text-[11px]"
+        >
+          {(
+            [
+              { id: 'kokoro_onnx', label: t('settings.tts.engineKokoro') },
+              { id: 'web_speech', label: t('settings.tts.engineWebSpeech') },
+            ] as { id: TtsEngine; label: string }[]
+          ).map((item) => (
+            <label
+              key={item.id}
+              className={cn(
+                'relative flex min-h-6 cursor-pointer items-center rounded-[7px] px-2.5 py-1 font-medium transition-colors select-none',
+                'has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-[var(--accent-a)]',
+                ttsEngine === item.id
+                  ? 'bg-gradient-to-br from-[var(--accent-a)] to-[var(--accent-b)] text-white shadow-sm'
+                  : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]',
+              )}
+            >
+              <input
+                type="radio"
+                name={engineGroupName}
+                value={item.id}
+                checked={ttsEngine === item.id}
+                disabled={disabled}
+                onChange={() => setTtsEngine(item.id)}
+                className="sr-only"
+              />
+              <span>{item.label}</span>
+            </label>
+          ))}
         </div>
       </div>
 
-      {/* Kokoro ONNX 模型状态与控制 */}
       {ttsEngine === 'kokoro_onnx' && (
         <div className="flex flex-col gap-3">
-          {/* 状态指示栏 */}
-          <div className="flex items-center justify-between rounded-[8px] border border-[var(--stroke)] bg-[var(--surface-muted)]/50 p-2.5">
-            <div className="flex items-center gap-2 text-[12px]">
+          <div className="flex items-center justify-between gap-3 rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--surface-1)] px-3 py-2.5">
+            <div role="status" className="flex min-w-0 items-center gap-2 text-[12px]">
               {isInstalling ? (
                 <>
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-b)]" />
-                  <span className="font-medium text-[var(--text)]">{t('settings.tts.downloading')}</span>
+                  <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin text-[var(--accent-b)]" />
+                  <span className="truncate font-medium text-[var(--text)]">
+                    {t('settings.tts.downloading')}
+                  </span>
                 </>
+              ) : !status && loading ? (
+                <span>{t('settings.tts.checking')}</span>
               ) : isInstalled ? (
                 <>
-                  <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-                  <div>
+                  <CheckCircle2 aria-hidden="true" className="h-4 w-4 shrink-0 text-emerald-500" />
+                  <div className="flex flex-wrap items-baseline gap-x-1.5">
                     <span className="font-medium text-[var(--text)]">{t('settings.tts.ready')}</span>
-                    <span className="ml-1.5 text-[10px] text-[var(--faint)]">
-                      {t('settings.tts.int8Quantized', { mb: formatMb(status?.installed_bytes ?? 0) })}
+                    <span className="text-[11px] tabular-nums text-[var(--muted)]">
+                      {formatMiB(status.installed_bytes)} MiB
                     </span>
                   </div>
                 </>
               ) : (
                 <>
-                  <AlertCircle className="h-4 w-4 text-amber-500" />
-                  <div>
-                    <span className="font-medium text-[var(--text)]">{t('settings.tts.notInstalled')}</span>
-                    <span className="ml-1.5 text-[10px] text-[var(--faint)]">
-                      {t('settings.tts.needDownload', { mb: formatMb(status?.download_bytes ?? 94972316) })}
+                  <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0 text-amber-400" />
+                  <div className="flex flex-wrap items-baseline gap-x-1.5">
+                    <span className="font-medium text-[var(--text)]">
+                      {t('settings.tts.notInstalled')}
                     </span>
+                    {status && (
+                      <span className="text-[11px] tabular-nums text-[var(--muted)]">
+                        {t('settings.tts.needDownload', { mib: formatMiB(status.download_bytes) })}
+                      </span>
+                    )}
                   </div>
                 </>
               )}
             </div>
 
-            {/* 操作按钮 */}
-            <div>
+            <div className="shrink-0">
               {isInstalling ? (
-                <span className="text-[11px] font-mono text-[var(--accent-b)]">
-                  {progress
-                    ? `${((progress.downloaded / Math.max(progress.total, 1)) * 100).toFixed(0)}%`
-                    : t('settings.tts.preparing')}
+                <span className="font-mono text-[11px] tabular-nums text-[var(--accent-b)]">
+                  {percent !== undefined ? `${percent}%` : t('settings.tts.preparing')}
                 </span>
               ) : isInstalled ? (
-                <button
+                <Button
                   type="button"
+                  size="sm"
+                  variant="ghost"
                   onClick={() => void deleteTts()}
-                  className="flex items-center gap-1 rounded-[6px] border border-rose-500/30 px-2 py-1 text-[11px] text-rose-400 transition-colors hover:bg-rose-500/10 hover:text-rose-300 cursor-pointer"
+                  disabled={disabled || loading || preview !== 'idle'}
                   title={t('settings.tts.uninstallTitle')}
+                  className="border-rose-500/30 text-rose-400 hover:bg-rose-500/10 hover:text-rose-300"
                 >
-                  <Trash2 className="h-3 w-3" />
+                  <Trash2 aria-hidden="true" className="h-3 w-3" />
                   <span>{t('settings.tts.uninstall')}</span>
-                </button>
+                </Button>
               ) : (
-                <button
+                <Button
                   type="button"
+                  size="sm"
+                  variant="primary"
                   onClick={() => void install()}
-                  disabled={loading}
-                  className="flex items-center gap-1 rounded-[6px] bg-[var(--accent-b)] px-3 py-1 text-[11px] font-medium text-white shadow-sm transition-opacity hover:opacity-90 cursor-pointer"
+                  disabled={loading || disabled}
                 >
-                  <Download className="h-3 w-3" />
+                  <Download aria-hidden="true" className="h-3 w-3" />
                   <span>{t('settings.tts.downloadInstall')}</span>
-                </button>
+                </Button>
               )}
             </div>
           </div>
 
-          {/* 进度条 */}
-          {isInstalling && progress && (
-            <div className="flex flex-col gap-1">
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]">
-                <div
-                  className="h-full bg-[var(--accent-b)] transition-all duration-200"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      (progress.downloaded / Math.max(progress.total, 1)) * 100,
-                    )}%`,
-                  }}
-                />
-              </div>
-              <div className="flex justify-between text-[10px] font-mono text-[var(--faint)]">
-                <span>{progress.file || t('settings.tts.downloadingWeights')}</span>
-                <span>
-                  {formatMb(progress.downloaded)} / {formatMb(progress.total)} MB
-                </span>
-              </div>
+          {/* 原生 <progress> 下载进度条 */}
+          {isInstalling && (
+            <div className="flex flex-col gap-1.5">
+              <progress
+                className="tp-progress"
+                aria-label={t('settings.tts.downloading')}
+                max={100}
+                value={percent}
+              />
+              {progress && (
+                <div className="flex justify-between font-mono text-[10px] tabular-nums text-[var(--muted)]">
+                  <span className="truncate">{progress.file || t('settings.tts.downloadingWeights')}</span>
+                  <span className="shrink-0">
+                    {formatMiB(progress.downloaded)} / {formatMiB(progress.total)} MiB
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
-          {error && (
-            <p className="rounded-[6px] bg-rose-500/10 p-2 text-[11px] text-rose-400">
-              {error}
+          {(error || previewError) && (
+            <p
+              role="alert"
+              className="rounded-[var(--r-ctrl)] border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-400"
+            >
+              {error || previewError}
             </p>
           )}
 
-          {/* 发音人与语速调节 */}
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            {/* 发音人 */}
-            <div className="flex flex-col gap-1">
+          {/* 发音人（统一主题 Select，避免 WebView2 暗色白底原生下拉框）与语速调节 */}
+          <div className="grid grid-cols-2 gap-3 pt-0.5">
+            <div className="flex flex-col gap-1.5">
               <HoverTipText
                 text={t('settings.tts.voiceLabel')}
                 tip={t('settings.tts.voiceHint')}
-                className="text-[11px] font-medium text-[var(--faint)]"
+                className="text-[11px] font-medium text-[var(--muted)]"
               />
-              <select
+              <Select
+                size="sm"
+                ariaLabel={t('settings.tts.voiceLabel')}
                 value={ttsVoice}
-                onChange={(e) => setTtsVoice(e.target.value)}
-                className="rounded-[6px] border border-[var(--stroke)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:border-[var(--accent-b)] cursor-pointer"
-              >
-                {status?.voices && status.voices.length > 0 ? (
-                  status.voices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {t(`settings.tts.voices.${v.id}`, { defaultValue: v.label })}
-                    </option>
-                  ))
-                ) : (
-                  <>
-                    <option value="af_heart">{t('settings.tts.voices.af_heart')}</option>
-                    <option value="af_bella">{t('settings.tts.voices.af_bella')}</option>
-                    <option value="am_adam">{t('settings.tts.voices.am_adam')}</option>
-                    <option value="bf_emma">{t('settings.tts.voices.bf_emma')}</option>
-                    <option value="bm_george">{t('settings.tts.voices.bm_george')}</option>
-                  </>
-                )}
-              </select>
+                onChange={setTtsVoice}
+                options={voiceOptions}
+              />
             </div>
 
-            {/* 语速 */}
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="font-medium text-[var(--faint)]">{t('settings.tts.speedLabel')}</span>
-                <span className="font-mono text-[var(--text)]">{ttsSpeed.toFixed(1)}x</span>
+                <label htmlFor={speedInputId} className="font-medium text-[var(--muted)]">
+                  {t('settings.tts.speedLabel')}
+                </label>
+                <span className="font-mono tabular-nums text-[var(--text)]">
+                  {ttsSpeed.toFixed(1)}x
+                </span>
               </div>
-              <input
-                type="range"
-                min="0.6"
-                max="1.6"
-                step="0.1"
-                value={ttsSpeed}
-                onChange={(e) => setTtsSpeed(parseFloat(e.target.value))}
-                className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-[var(--stroke)] accent-[var(--accent-b)]"
-              />
+              <div className="flex h-7 items-center">
+                <input
+                  id={speedInputId}
+                  type="range"
+                  min={0.6}
+                  max={1.6}
+                  step={0.1}
+                  value={ttsSpeed}
+                  onChange={(e) => setTtsSpeed(parseFloat(e.target.value))}
+                  className="tp-slider focus-ring w-full rounded-full"
+                />
+              </div>
             </div>
           </div>
 
-          {/* 试听按钮与轻量悬浮提示 */}
-          <div className="flex items-center justify-between border-t border-[var(--stroke)] pt-2.5">
+          {/* 试听 / 停止按钮与降级提示 */}
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--stroke)] pt-2.5">
             <HoverTipText
-              text={t('settings.tts.fallbackHint')}
-              tip={t('settings.tts.engineDesc')}
-              className="text-[11px] text-[var(--faint)] select-none font-normal"
+              text={preview === 'synthesizing' ? t('settings.tts.synthesizing') : t('settings.tts.previewHint')}
+              tip={t('settings.tts.fallbackHint')}
+              className="text-[11px] text-[var(--muted)] select-none font-normal"
             />
-            <button
+            <Button
               type="button"
-              onClick={handleTest}
-              disabled={isPlayingPreview}
-              className="flex items-center gap-1.5 rounded-[6px] border border-[var(--stroke)] bg-[var(--surface-muted)] px-3 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+              size="sm"
+              variant={preview !== 'idle' ? 'primary' : 'ghost'}
+              onClick={handleTogglePreview}
+              disabled={disabled || (preview === 'idle' && (!isInstalled || isInstalling || loading))}
+              className="shrink-0"
             >
-              {isPlayingPreview ? (
-                <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-b)]" />
+              {preview !== 'idle' ? (
+                <>
+                  <Square aria-hidden="true" className="h-2.5 w-2.5 fill-current" />
+                  <span>{t('settings.tts.stopPreview')}</span>
+                </>
               ) : (
-                <Play className="h-3 w-3 text-[var(--accent-b)]" />
+                <>
+                  <Play aria-hidden="true" className="h-3 w-3 text-[var(--accent-b)]" />
+                  <span>{t('settings.tts.previewVoice')}</span>
+                </>
               )}
-              <span>{t('settings.tts.previewVoice')}</span>
-            </button>
+            </Button>
           </div>
         </div>
       )}

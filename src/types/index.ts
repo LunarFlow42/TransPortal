@@ -198,6 +198,11 @@ export interface OcrConfig {
   engine: OcrEngineId;
   language: string | null;
 }
+export interface OcrBenchmark {
+  config: OcrConfig;
+  warmup_ms: number;
+  median_ms: number;
+}
 export type OcrStage = 'capturing' | 'recognizing' | 'ready' | 'cancelled' | 'error';
 
 export interface OcrEvent {

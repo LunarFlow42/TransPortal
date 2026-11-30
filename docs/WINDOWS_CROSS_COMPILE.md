@@ -15,7 +15,7 @@ pnpm build:windows
 该脚本会自动执行：
 1. 工具链依赖自检（`makensis`, `clang`, `lld`, `cargo-xwin`）
 2. 目标架构检查与安装（`x86_64-pc-windows-msvc`）
-3. 下载与校验 Windows 版本的 ONNX OCR 运行时及离线模型
+3. 下载与校验 PP-OCRv6 离线模型与字典（纯 Rust RTen 推理，无需平台运行库）
 4. 静态编译前端资源（Vite -> `dist/`）
 5. 运行 Tauri 生产打包管线，将前端资源 100% 离线注入内核二进制，生成 NSIS 安装包
 6. 自动计算安装包 SHA-256 并生成 `.sha256` 校验文件

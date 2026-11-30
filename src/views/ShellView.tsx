@@ -457,8 +457,12 @@ export const ShellView: React.FC = () => {
     }
   };
 
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const isResizing = isManualResizingRef.current;
-  const showTransition = smoothTransitions && !isResizing;
+  const showTransition = smoothTransitions && !isResizing && !prefersReducedMotion;
 
   const animationStyle: React.CSSProperties = showTransition
     ? stage === 'entering' || stage === 'entered'
@@ -536,8 +540,12 @@ export const ShellView: React.FC = () => {
                 title={t('settings.translation.providers')}
               />
             </div>
-            <IconButton title={t('settings.title')} onClick={() => void openSettingsWindow()}>
-              <Settings className="h-3.5 w-3.5" />
+            <IconButton
+              aria-label={t('settings.title')}
+              title={t('settings.title')}
+              onClick={() => void openSettingsWindow()}
+            >
+              <Settings aria-hidden="true" className="h-3.5 w-3.5" />
             </IconButton>
           </div>
 
@@ -547,6 +555,7 @@ export const ShellView: React.FC = () => {
               <input
                 ref={inputRef}
                 type="text"
+                aria-label={t('shell.placeholder')}
                 value={manualInput}
                 onChange={(e) => setManualInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -562,14 +571,15 @@ export const ShellView: React.FC = () => {
               {manualInput.length > 0 && (
                 <button
                   type="button"
+                  aria-label={t('shell.clearInput')}
                   onClick={() => {
                     setManualInput('');
                     inputRef.current?.focus();
                   }}
                   title={t('shell.clearInput')}
-                  className="mr-1.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] cursor-pointer transition-colors"
+                  className="focus-ring mr-1.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] cursor-pointer transition-colors"
                 >
-                  <span className="text-xs leading-none">×</span>
+                  <span aria-hidden="true" className="text-xs leading-none">×</span>
                 </button>
               )}
               <button

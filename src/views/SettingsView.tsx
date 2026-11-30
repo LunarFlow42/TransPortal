@@ -246,8 +246,21 @@ export const SettingsView: React.FC = () => {
   }, []);
 
   const isDev = import.meta.env.DEV || devUnlocked;
+  const searchInputRef = React.useRef<HTMLInputElement>(null);
   const saveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const isInitialMount = React.useRef(true);
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, []);
 
   const triggerSaveNotice = React.useCallback(() => {
     setSavedPulse(true);
@@ -476,7 +489,7 @@ export const SettingsView: React.FC = () => {
             className="text-[13px] font-medium text-[var(--text)]"
           />
           {status?.active && (
-            <span className="text-[10px] text-emerald-400 font-mono shrink-0">
+            <span className="shrink-0 text-xs leading-normal text-emerald-700 dark:text-emerald-400">
               {status.system
                 ? t(report?.portal_managed ? 'settings.shortcuts.desktopAuthorized' : 'settings.shortcuts.systemHook')
                 : t('settings.shortcuts.ready')}
@@ -509,7 +522,8 @@ export const SettingsView: React.FC = () => {
             onKeyDown={(e) => onShortcutKeyDown(item.id, e)}
             placeholder={t('settings.shortcuts.clickToRecord')}
             className={cn(
-              'w-full text-center font-mono text-xs cursor-pointer select-none',
+              'w-full text-center text-xs cursor-pointer select-none',
+              !isRecording && currentVal && 'font-mono',
               isRecording
                 ? 'border-[rgba(99,102,241,0.75)] shadow-[0_0_0_3px_rgba(99,102,241,0.22)]'
                 : 'hover:border-[var(--stroke-strong)]',
@@ -531,23 +545,28 @@ export const SettingsView: React.FC = () => {
           <div className="flex items-center gap-2 text-[13px] font-semibold">
             <img
               src={appIcon}
-              alt="TransPortal Logo"
+              alt=""
               className="h-5 w-5 rounded-[5px] object-cover shadow-[0_2px_8px_rgba(34,211,238,0.35)] ring-1 ring-white/10 select-none"
             />
-            <span>TransPortal {t('settings.title')}</span>
+            <h1 className="m-0 text-[13px] font-semibold">TransPortal {t('settings.title')}</h1>
           </div>
           <div className="flex items-center gap-2">
             <SavedBadge saved={savedPulse} />
             <div className="flex items-center gap-0.5">
-              <IconButton title={t('common.close')} onClick={() => void getCurrentWindow().minimize()}>
-                <Minus className="h-3.5 w-3.5" />
+              <IconButton
+                aria-label={t('common.minimize')}
+                title={t('common.minimize')}
+                onClick={() => void getCurrentWindow().minimize()}
+              >
+                <Minus aria-hidden="true" className="h-3.5 w-3.5" />
               </IconButton>
               <IconButton
+                aria-label={`${t('common.close')} (Esc)`}
                 title={`${t('common.close')} (Esc)`}
                 onClick={() => void closeSettingsWindow()}
                 className="hover:bg-rose-500/90 hover:text-white"
               >
-                <X className="h-3.5 w-3.5" />
+                <X aria-hidden="true" className="h-3.5 w-3.5" />
               </IconButton>
             </div>
           </div>
@@ -562,7 +581,10 @@ export const SettingsView: React.FC = () => {
         {/* 主体两栏布局：左侧竖向导航侧边栏 + 右侧内容区 */}
         <div className="flex flex-1 min-h-0 overflow-hidden">
           {/* 左侧竖向导航栏 */}
-          <aside className="flex w-56 shrink-0 flex-col border-r border-[var(--stroke)] bg-[var(--surface-2)]/30 overflow-y-auto p-2.5 gap-1 select-none">
+          <nav
+            aria-label={t('settings.categoryTitle')}
+            className="flex w-52 shrink-0 flex-col border-r border-[var(--stroke)] bg-[var(--surface-2)]/30 overflow-y-auto p-2.5 gap-1 select-none"
+          >
             <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--faint)]">
               {t('settings.categoryTitle')}
             </div>
@@ -572,35 +594,38 @@ export const SettingsView: React.FC = () => {
                 <button
                   key={tItem.id}
                   type="button"
+                  aria-current={isActive ? 'page' : undefined}
                   title={t(tItem.labelKey)}
                   onClick={() => {
                     setActiveTab(tItem.id);
                     if (isSearching) setSearchQuery('');
                   }}
                   className={cn(
-                    'flex items-center gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-xs font-medium transition-all text-left cursor-pointer',
+                    'focus-ring flex items-center gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-xs font-medium transition-colors text-left cursor-pointer',
                     isActive
                       ? 'bg-[var(--surface-3)] text-[var(--text)] shadow-sm font-semibold'
                       : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-3)]/60',
                   )}
                 >
-                  <span className={cn('shrink-0', isActive ? 'text-[var(--accent-b)]' : 'text-[var(--muted)]')}>
+                  <span aria-hidden="true" className={cn('shrink-0', isActive ? 'text-[var(--accent-b)]' : 'text-[var(--muted)]')}>
                     {tItem.icon}
                   </span>
                   <span className="truncate">{t(tItem.labelKey)}</span>
                 </button>
               );
             })}
-          </aside>
+          </nav>
 
           {/* 右侧设置内容区 */}
-          <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
+          <main className="flex flex-1 min-w-0 flex-col overflow-hidden">
             {/* 顶栏：全局搜索 */}
             <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--stroke)] px-4 py-2.5 bg-[var(--surface-2)]/20">
               <div className="relative flex-1 flex items-center">
-                <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--muted)]" />
+                <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--muted)]" />
                 <input
-                  type="text"
+                  ref={searchInputRef}
+                  type="search"
+                  aria-label={t('common.search')}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
@@ -610,17 +635,25 @@ export const SettingsView: React.FC = () => {
                     }
                   }}
                   placeholder={t('common.search')}
-                  className="w-full rounded-[var(--r-ctrl)] border border-[var(--stroke)] bg-[var(--surface-2)] pl-8 pr-8 py-1.5 text-xs text-[var(--text)] placeholder-[var(--faint)] outline-none transition-colors focus:border-[var(--accent-b)] focus:bg-[var(--surface-3)]"
+                  className="focus-ring w-full rounded-[var(--r-ctrl)] border border-[var(--stroke)] bg-[var(--surface-2)] pl-8 pr-14 py-1.5 text-xs text-[var(--text)] placeholder-[var(--faint)] transition-colors focus:border-[var(--accent-b)] focus:bg-[var(--surface-3)]"
                 />
-                {isSearching && (
+                {isSearching ? (
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
+                    aria-label={t('common.clear')}
+                    onClick={() => {
+                      setSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
                     title={t('common.clear')}
-                    className="absolute right-2.5 flex h-4 w-4 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] transition-colors cursor-pointer"
+                    className="focus-ring absolute right-2 flex h-5 w-5 items-center justify-center rounded-full text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] transition-colors cursor-pointer"
                   >
-                    <span className="text-xs leading-none">×</span>
+                    <span aria-hidden="true" className="text-xs leading-none">×</span>
                   </button>
+                ) : (
+                  <kbd className="pointer-events-none absolute right-2.5 rounded border border-[var(--stroke)] bg-[var(--surface-3)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--muted)]">
+                    Ctrl+K
+                  </kbd>
                 )}
               </div>
             </div>
@@ -679,12 +712,13 @@ export const SettingsView: React.FC = () => {
                       </div>
                       <input
                         type="range"
+                        aria-label={t('settings.general.overlayOpacity')}
                         min={25}
                         max={100}
                         step={1}
                         value={Math.round(overlayOpacity * 100)}
                         onChange={(e) => setOverlayOpacity(Number(e.target.value) / 100)}
-                        className="flex-1 cursor-pointer accent-[var(--accent-a)]"
+                        className="tp-slider focus-ring flex-1 rounded-full"
                       />
                       <span className="w-9 shrink-0 text-right text-[11px] tabular-nums text-[var(--muted)]">
                         {Math.round(overlayOpacity * 100)}%
@@ -702,12 +736,13 @@ export const SettingsView: React.FC = () => {
                       </div>
                       <input
                         type="range"
+                        aria-label={t('settings.general.fontSize')}
                         min={12}
                         max={20}
                         step={1}
                         value={fontSize}
                         onChange={(e) => setFontSize(Number(e.target.value))}
-                        className="flex-1 cursor-pointer accent-[var(--accent-a)]"
+                        className="tp-slider focus-ring flex-1 rounded-full"
                       />
                       <span className="w-9 shrink-0 text-right text-[11px] tabular-nums text-[var(--muted)]">
                         {fontSize}px
@@ -1190,16 +1225,16 @@ export const SettingsView: React.FC = () => {
 
               {/* 搜索无结果提示 */}
               {isSearching && !anyMatch && (
-                <div className="flex flex-col items-center justify-center p-8 text-center text-xs text-[var(--muted)]">
-                  <AlertCircle className="h-8 w-8 text-[var(--muted)] mb-2 opacity-50" />
+                <div role="status" className="flex flex-col items-center justify-center p-8 text-center text-xs text-[var(--muted)]">
+                  <AlertCircle aria-hidden="true" className="h-8 w-8 text-[var(--muted)] mb-2 opacity-50" />
                   <p>{i18n.language.startsWith('zh') ? `未找到与 “${searchQuery}” 匹配的设置项` : `No settings match "${searchQuery}"`}</p>
                   <p className="text-[11px] text-[var(--faint)] mt-1">
-                    {i18n.language.startsWith('zh') ? '请尝试搜索其他关键词 · 如：主题、快捷键、OCR、语言' : 'Try searching for other terms like theme, shortcut, OCR, language'}
+                    {i18n.language.startsWith('zh') ? '请尝试搜索其他关键词 · 如：主题、快捷键、OCR、语音' : 'Try searching for other terms like theme, shortcut, OCR, speech'}
                   </p>
                 </div>
               )}
             </div>
-          </div>
+          </main>
         </div>
       </div>
     </div>

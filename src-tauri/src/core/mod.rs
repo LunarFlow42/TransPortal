@@ -7,7 +7,6 @@ pub mod integrity;
 pub mod intent;
 pub mod learning;
 pub mod ocr;
-pub(crate) mod onnx_runtime;
 pub mod selection;
 pub mod shell;
 pub mod shortcut;

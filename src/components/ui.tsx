@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useRef, useState } from 'react';
+import React, { forwardRef, useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../utils/cn';
@@ -447,18 +447,20 @@ export const SavedBadge: React.FC<{
 }> = ({ saved, className }) => {
   const { t } = useTranslation();
   return (
-  <div
-    className={cn(
-      'inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400 transition-all duration-300 select-none shadow-[0_2px_8px_rgba(16,185,129,0.15)]',
-      saved
-        ? 'opacity-100 scale-100 pointer-events-auto'
-        : 'opacity-0 scale-95 pointer-events-none',
-      className,
-    )}
-  >
-    <Check className="h-2.5 w-2.5 shrink-0 text-emerald-400" />
-    <span>{t('common.saved')}</span>
-  </div>
+    <div
+      role="status"
+      aria-live="polite"
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-400 transition-opacity duration-200 select-none shadow-[0_2px_8px_rgba(16,185,129,0.15)]',
+        saved
+          ? 'opacity-100 pointer-events-auto'
+          : 'opacity-0 pointer-events-none',
+        className,
+      )}
+    >
+      <Check aria-hidden="true" className="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+      <span>{saved ? t('common.saved') : ''}</span>
+    </div>
   );
 };
 
@@ -492,7 +494,7 @@ export const Pill: React.FC<{
 
 
 /* ------------------------------------------------------------------ *
- * Tooltip & HoverTipText — elegant hover explanations without '?' icons
+ * Tooltip & HoverTipText — high-contrast hover/focus explanations
  * ------------------------------------------------------------------ */
 export const Tooltip: React.FC<{
   content: React.ReactNode;
@@ -500,7 +502,8 @@ export const Tooltip: React.FC<{
   className?: string;
   side?: 'top' | 'bottom';
   align?: 'left' | 'center';
-}> = ({ content, children, className, side = 'top', align = 'left' }) => {
+  id?: string;
+}> = ({ content, children, className, side = 'top', align = 'left', id }) => {
   const [visible, setVisible] = useState(false);
   return (
     <div
@@ -509,13 +512,20 @@ export const Tooltip: React.FC<{
       onMouseLeave={() => setVisible(false)}
       onFocus={() => setVisible(true)}
       onBlur={() => setVisible(false)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && visible) {
+          e.stopPropagation();
+          setVisible(false);
+        }
+      }}
     >
       {children}
       {visible && (
         <div
+          id={id}
           role="tooltip"
           className={cn(
-            'pointer-events-none absolute z-50 w-max max-w-xs rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--surface-1)] px-2.5 py-1.5 text-[11px] font-normal leading-relaxed text-[var(--text)] shadow-[0_8px_24px_rgba(0,0,0,0.5)] backdrop-blur-xl transition-all duration-150 animate-in fade-in select-none',
+            'pointer-events-none absolute z-50 w-max max-w-xs rounded-[var(--r-inner)] border border-[var(--stroke-strong)] bg-[var(--popover-bg)] px-2.5 py-1.5 text-[11px] font-normal leading-relaxed text-[var(--text)] shadow-[0_10px_28px_rgba(0,0,0,0.45)] backdrop-blur-xl transition-opacity duration-150 select-none',
             side === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5',
             align === 'left' ? 'left-0' : 'left-1/2 -translate-x-1/2',
           )}
@@ -531,18 +541,23 @@ export const HoverTipText: React.FC<{
   text: React.ReactNode;
   tip: React.ReactNode;
   className?: string;
-}> = ({ text, tip, className }) => (
-  <Tooltip content={tip} align="left">
-    <span
-      className={cn(
-        'cursor-help transition-colors border-b border-dashed border-[var(--stroke-strong)]/60 hover:border-[var(--accent-b)] hover:text-[var(--accent-b)] select-none',
-        className,
-      )}
-    >
-      {text}
-    </span>
-  </Tooltip>
-);
+}> = ({ text, tip, className }) => {
+  const tipId = useId();
+  return (
+    <Tooltip id={tipId} content={tip} align="left">
+      <span
+        tabIndex={0}
+        aria-describedby={tipId}
+        className={cn(
+          'cursor-help rounded-[3px] transition-colors border-b border-dashed border-[var(--stroke-strong)]/60 hover:border-[var(--accent-b)] hover:text-[var(--accent-b)] focus-ring select-none',
+          className,
+        )}
+      >
+        {text}
+      </span>
+    </Tooltip>
+  );
+};
 
 export const InfoHint: React.FC<{ text: React.ReactNode; className?: string }> = ({
   text,

@@ -1,25 +1,32 @@
 use super::types::{OcrError, TextLine};
 use super::utils::OcrUtils;
 use ndarray::{Array4, s};
-use ort::environment::Environment;
-use ort::inputs;
-use ort::session::Session;
-use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
-use ort::value::Tensor;
+use rten::{Dimension, Model};
+use rten_tensor::{AsView, Layout, NdTensor, Tensor};
 use std::collections::HashMap;
 
 const CRNN_DST_HEIGHT: u32 = 48;
 const MEAN_VALUES: [f32; 3] = [127.5, 127.5, 127.5];
 const NORM_VALUES: [f32; 3] = [1.0 / 127.5, 1.0 / 127.5, 1.0 / 127.5];
 
-#[derive(Debug)]
 pub struct CrnnNet {
-    session: Option<Session>,
+    model: Option<Model>,
     keys: Vec<String>,
-    input_names: Vec<String>,
     dst_height: u32,
     min_width: u32,
     use_bgr: bool,
+}
+
+impl std::fmt::Debug for CrnnNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrnnNet")
+            .field("loaded", &self.model.is_some())
+            .field("keys_len", &self.keys.len())
+            .field("dst_height", &self.dst_height)
+            .field("min_width", &self.min_width)
+            .field("use_bgr", &self.use_bgr)
+            .finish()
+    }
 }
 
 impl Default for CrnnNet {
@@ -31,89 +38,66 @@ impl Default for CrnnNet {
 impl CrnnNet {
     pub fn new() -> Self {
         Self {
-            session: None,
+            model: None,
             keys: Vec::new(),
-            input_names: Vec::new(),
             dst_height: CRNN_DST_HEIGHT,
             min_width: 1,
             use_bgr: false,
         }
     }
 
-    pub fn init_model(
-        &mut self,
-        environment: &Environment,
-        path: &str,
-        num_thread: usize,
-        builder_fn: Option<fn(SessionBuilder) -> ort::Result<SessionBuilder>>,
-    ) -> Result<(), OcrError> {
-        self.init_model_inner(environment, path, num_thread, builder_fn, None)
+    pub fn init_model(&mut self, path: &str) -> Result<(), OcrError> {
+        self.init_model_inner(path, None)
     }
 
     pub fn init_model_with_dictionary(
         &mut self,
-        environment: &Environment,
         path: &str,
         character_dict_path: &str,
-        builder_fn: fn(SessionBuilder) -> ort::Result<SessionBuilder>,
     ) -> Result<(), OcrError> {
-        self.init_model_inner(
-            environment,
-            path,
-            0,
-            Some(builder_fn),
-            Some(character_dict_path),
-        )
+        self.init_model_inner(path, Some(character_dict_path))
     }
 
     fn init_model_inner(
         &mut self,
-        environment: &Environment,
         path: &str,
-        num_thread: usize,
-        builder_fn: Option<fn(SessionBuilder) -> ort::Result<SessionBuilder>>,
         character_dict_path: Option<&str>,
     ) -> Result<(), OcrError> {
-        let builder = Session::builder(environment)?;
-        let mut builder = match builder_fn {
-            Some(custom) => custom(builder)?,
-            None => builder
-                .with_optimization_level(GraphOptimizationLevel::Level2)?
-                .with_intra_threads(num_thread)?
-                .with_inter_threads(num_thread)?,
-        };
-        let session = builder.commit_from_file(path)?;
-        self.input_names = session
-            .inputs()
-            .iter()
-            .map(|input| input.name().to_string())
-            .collect();
+        let model = Model::load_file(path)?;
+        if model.input_ids().is_empty() || model.output_ids().is_empty() {
+            return Err(OcrError::InvalidModel("识别模型缺少输入或输出节点".into()));
+        }
 
         // 动态根据模型输入张量高度适配（默认 48）
-        let dst_height = if let Some(input) = session.inputs().first() {
-            if let ort::value::ValueType::Tensor { shape, .. } = input.dtype() {
-                shape.get(2).copied().filter(|&d| d > 0).unwrap_or(48) as u32
-            } else {
-                CRNN_DST_HEIGHT
-            }
-        } else {
-            CRNN_DST_HEIGHT
+        let dst_height = match model.input_shape(0) {
+            Some(shape) => match shape.get(2) {
+                Some(Dimension::Fixed(d)) if *d > 0 => *d as u32,
+                _ => CRNN_DST_HEIGHT,
+            },
+            None => CRNN_DST_HEIGHT,
         };
         self.dst_height = dst_height;
 
         let keys = match character_dict_path {
             Some(path) => Self::keys_from_metadata(Some(std::fs::read_to_string(path)?))?,
-            None => Self::keys_from_metadata(session.metadata()?.custom("character"))?,
-        };
-        let output = session.outputs().first().ok_or(OcrError::EmptyOutput)?;
-        match output.dtype() {
-            ort::value::ValueType::Tensor { shape, .. } if shape.len() == 3 => {
-                if shape[2] > 0 {
-                    Self::validate_dictionary_size(shape[2] as usize, keys.len())?;
-                }
+            None => {
+                let embedded = model.metadata().get("character").map(str::to_string);
+                Self::keys_from_metadata(embedded)?
             }
-            _ => return Err(OcrError::InvalidModel("识别输出必须是 N×T×C 张量".into())),
+        };
+
+        let output_id = model.output_ids()[0];
+        if let Some(shape) = model.node_info(output_id).and_then(|info| info.shape()) {
+            if shape.len() != 3 {
+                return Err(OcrError::InvalidModel("识别输出必须是 N×T×C 张量".into()));
+            }
+            if let Dimension::Fixed(classes) = shape[2]
+                && classes > 0
+            {
+                Self::validate_dictionary_size(classes, keys.len())?;
+            }
         }
+
         self.min_width = if character_dict_path.is_some() {
             320
         } else {
@@ -121,7 +105,7 @@ impl CrnnNet {
         };
         self.use_bgr = character_dict_path.is_some();
         self.keys = keys;
-        self.session = Some(session);
+        self.model = Some(model);
         Ok(())
     }
 
@@ -179,27 +163,31 @@ impl CrnnNet {
     fn get_text_line(&mut self, img_src: &image::RgbImage) -> Result<TextLine, OcrError> {
         let input_tensors =
             Self::preprocess(img_src, self.dst_height, self.min_width, self.use_bgr);
-        let session = self
-            .session
-            .as_mut()
-            .ok_or(OcrError::SessionNotInitialized)?;
-        if self.input_names.is_empty() {
-            return Err(OcrError::SessionNotInitialized);
-        }
+        let model = self.model.as_ref().ok_or(OcrError::SessionNotInitialized)?;
 
-        let input_tensor = Tensor::from_array(input_tensors)?;
+        let input_shape = input_tensors.shape();
+        let shape = [
+            input_shape[0],
+            input_shape[1],
+            input_shape[2],
+            input_shape[3],
+        ];
+        let (raw, _offset) = input_tensors.into_raw_vec_and_offset();
+        let input_tensor = NdTensor::from_data(shape, raw);
 
-        let outputs = session.run(inputs![self.input_names[0].as_str() => input_tensor])?;
-
-        let (_, red_data) = outputs.iter().next().ok_or(OcrError::EmptyOutput)?;
-        let (shape, src_slice) = red_data.try_extract_tensor::<f32>()?;
-        if shape.len() != 3 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 {
+        let output = model.run_one(input_tensor.into(), None)?;
+        let out_tensor: Tensor<f32> = output
+            .try_into()
+            .map_err(|_| OcrError::InvalidModel("识别输出不是 f32 张量".into()))?;
+        let out_shape = out_tensor.shape();
+        if out_shape.len() != 3 || out_shape[0] != 1 || out_shape[1] == 0 || out_shape[2] == 0 {
             return Err(OcrError::InvalidModel("识别输出必须是 1×T×C 张量".into()));
         }
-        let height = shape[1] as usize;
-        let width = shape[2] as usize;
+        let height = out_shape[1];
+        let width = out_shape[2];
 
-        Self::score_to_text_line(src_slice, height, width, &self.keys)
+        let contiguous = out_tensor.to_contiguous();
+        Self::score_to_text_line(contiguous.data(), height, width, &self.keys)
     }
 
     fn preprocess(

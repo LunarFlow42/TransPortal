@@ -1,16 +1,16 @@
 {
-  "id": "kokoro-82m-v1.0-onnx-q8",
+  "id": "kokoro-82m-v1.0",
   "model_family": "Kokoro-82M v1.0",
-  "precision": "INT8 (quantized)",
-  "runtime_version": "1.31.1",
+  "engine": "rten",
+  "precision": "FP16",
   "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX",
   "model": {
-    "name": "model_quantized.onnx",
-    "bytes": 92361116,
-    "sha256": "fbae9257e1e05ffc727e951ef9b9c98418e6d79f1c9b6b13bd59f5c9028a1478",
+    "name": "model_fp16.onnx",
+    "bytes": 163234740,
+    "sha256": "ba4527a874b42b21e35f468c10d326fdff3c7fc8cac1f85e9eb6c0dfc35c334a",
     "urls": [
-      "https://hf-mirror.com/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx",
-      "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_quantized.onnx"
+      "https://hf-mirror.com/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/468588286ebb2dd77c25b9771e5d165896538cce/onnx/model_fp16.onnx",
+      "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/468588286ebb2dd77c25b9771e5d165896538cce/onnx/model_fp16.onnx"
     ]
   },
   "voices": [

@@ -109,6 +109,17 @@ describe('OCR workflows', () => {
 });
 
 describe('native-backed settings', () => {
+  it('only records a benchmark from the timed settings sample, tagged with the engine that ran it', async () => {
+    const result = { config: { engine: 'onnx', language: null }, warmup_ms: 140, median_ms: 72 };
+    mockInvoke.mockResolvedValueOnce(result);
+    expect(await useAppStore.getState().benchmarkOcr()).toBe(72);
+    useAppStore.getState().applyOcrEvent(ocrEvent({ elapsed_ms: 450 }));
+    expect(useAppStore.getState().lastOcrBenchmark).toEqual(result);
+    mockInvoke.mockRejectedValueOnce('OCR busy');
+    await expect(useAppStore.getState().benchmarkOcr()).rejects.toBe('OCR busy');
+    expect(useAppStore.getState().lastOcrBenchmark).toBeNull();
+  });
+
   it('does not persist an invalid or occupied selection shortcut', async () => {
     mockInvoke.mockRejectedValueOnce('Alt+S is reserved');
     expect(await useAppStore.getState().setHotkey('Alt+S')).toBe(false);

@@ -61,12 +61,12 @@ Win+Shift+S（仅在用户显式绑定时） → ScreenCapture 观察系统截�
 
 ## ONNX 模型与分发
 
-当前固定使用 PaddlePaddle 官方发布的 PP-OCRv6 small 检测/识别 ONNX 模型（含独立 18,708 字符集字典 `ppocrv6_dict.txt`）与 RapidOCR 转换的 `ch_PP-LCNet_x0_25_textline_ori_cls_mobile` 方向分类模型，通过本地 PP-OCR 推理层 + `ort` 2.0.0-rc.15 调用 ONNX Runtime 1.31.1 CPU（来自微软官方 NuGet `Microsoft.ML.OnnxRuntime` 1.31.1）。三份模型均为未量化 FP32；`onnx_inspect` 示例可以检查张量类型与量化算子。
+当前固定使用 PaddlePaddle 官方发布的 PP-OCRv6 small 检测/识别 ONNX 模型（含独立 18,708 字符集字典 `ppocrv6_dict.txt`）与 RapidOCR 转换的 `ch_PP-LCNet_x0_25_textline_ori_cls_mobile` 方向分类模型，通过本地 PP-OCR 推理层 + 纯 Rust **`rten` 0.28** 直接执行 ONNX 图，**无需任何外部 C/C++ ONNX Runtime 动态库、无任何遥测上报**。三份模型均为未量化 FP32；`onnx_inspect` 示例可以检查张量类型与量化算子。
 
-- 支持准备 Windows / Linux (x86_64、aarch64) 与 macOS (aarch64) CPU 资源；下载地址、大小和 SHA-256 固定在 [manifest.json](../src-tauri/resources/ocr/manifest.json)。
-- `pnpm tauri build` 自动执行 `pnpm ocr:prepare`，把目标平台资源放入 `resources/ocr-bundle/`，再随应用分发。不包含下载缓存、其他平台运行库或调试符号。
+- 模型与字典与操作系统/CPU 架构完全无关，不再区分 Windows / Linux / macOS 的运行库压缩包；下载地址、大小和 SHA-256 固定在 [manifest.json](../src-tauri/resources/ocr/manifest.json)。
+- `pnpm tauri build` 自动执行 `pnpm ocr:prepare`，把校验通过的模型、字典和许可文本放入 `resources/ocr-bundle/`，再随应用分发。不包含下载缓存或外部运行库二进制。
 - 开发时运行 `pnpm ocr:prepare`，或在设置中点击 **安装并启用 ONNX**。所有下载发生在 Rust，前端仅接收进度。
-- 三份模型与字典合计约 30.6 MiB；Windows x86_64 展开后模型与运行库核心资源共约 47.4 MiB（Linux x86_64 约 59.0 MiB）。按需安装下载来自微软 NuGet 的多平台运行库包（~152.2 MiB）并仅白名单解压当前平台文件；已校验缓存可复用。
+- 三份模型与字典合计约 **30.6 MiB**（首次按需下载与展开后完全一致，不再需要下载 150+ MiB 的运行库归档）；已校验缓存可复用。
 - 打包资源优先使用；资源缺失或损坏时，设置中的安装入口写入应用数据目录的 `ocr/`，不修改安装目录。未通过校验的文件不能加载，部分下载可安全重试。
 - 第三方模型和库的许可文本、来源与声明随资源分发，见 [NOTICE.md](../src-tauri/resources/ocr/NOTICE.md)。后续引擎实现 `OcrEngine` 并注册后即可复用同一截图、图片、事件和翻译流程。
 

@@ -1,10 +1,7 @@
 use super::types::{Angle, OcrError};
 use super::utils::OcrUtils;
-use ort::environment::Environment;
-use ort::inputs;
-use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
-use ort::session::{Session, SessionOutputs};
-use ort::value::Tensor;
+use rten::{Dimension, Model};
+use rten_tensor::{AsView, NdTensor, Tensor};
 
 const MEAN_VALUES: [f32; 3] = [127.5, 127.5, 127.5];
 const NORM_VALUES: [f32; 3] = [1.0 / 127.5, 1.0 / 127.5, 1.0 / 127.5];
@@ -12,12 +9,20 @@ const ANGLE_DST_WIDTH: u32 = 192;
 const ANGLE_DST_HEIGHT: u32 = 48;
 const ANGLE_COLS: usize = 2;
 
-#[derive(Debug)]
 pub struct AngleNet {
-    session: Option<Session>,
-    input_names: Vec<String>,
+    model: Option<Model>,
     dst_width: u32,
     dst_height: u32,
+}
+
+impl std::fmt::Debug for AngleNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AngleNet")
+            .field("loaded", &self.model.is_some())
+            .field("dst_width", &self.dst_width)
+            .field("dst_height", &self.dst_height)
+            .finish()
+    }
 }
 
 impl Default for AngleNet {
@@ -29,51 +34,38 @@ impl Default for AngleNet {
 impl AngleNet {
     pub fn new() -> Self {
         Self {
-            session: None,
-            input_names: Vec::new(),
+            model: None,
             dst_width: ANGLE_DST_WIDTH,
             dst_height: ANGLE_DST_HEIGHT,
         }
     }
 
-    pub fn init_model(
-        &mut self,
-        environment: &Environment,
-        path: &str,
-        num_thread: usize,
-        builder_fn: Option<fn(SessionBuilder) -> ort::Result<SessionBuilder>>,
-    ) -> Result<(), OcrError> {
-        let builder = Session::builder(environment)?;
-        let mut builder = match builder_fn {
-            Some(custom) => custom(builder)?,
-            None => builder
-                .with_optimization_level(GraphOptimizationLevel::Level2)?
-                .with_intra_threads(num_thread)?
-                .with_inter_threads(num_thread)?,
-        };
-        let session = builder.commit_from_file(path)?;
-        self.input_names = session
-            .inputs()
-            .iter()
-            .map(|input| input.name().to_string())
-            .collect();
+    pub fn init_model(&mut self, path: &str) -> Result<(), OcrError> {
+        let model = Model::load_file(path)?;
+        if model.input_ids().is_empty() || model.output_ids().is_empty() {
+            return Err(OcrError::InvalidModel(
+                "方向分类模型缺少输入或输出节点".into(),
+            ));
+        }
 
         // 动态根据模型输入张量形状适配目标宽高（兼容 v4 的 48x192 与 v5 LCNet 的 80x160）
-        let (dst_height, dst_width) = if let Some(input) = session.inputs().first() {
-            if let ort::value::ValueType::Tensor { shape, .. } = input.dtype() {
-                let h = shape.get(2).copied().filter(|&d| d > 0).unwrap_or(48) as u32;
-                let w = shape.get(3).copied().filter(|&d| d > 0).unwrap_or(192) as u32;
+        let (dst_height, dst_width) = match model.input_shape(0) {
+            Some(shape) => {
+                let h = match shape.get(2) {
+                    Some(Dimension::Fixed(d)) if *d > 0 => *d as u32,
+                    _ => ANGLE_DST_HEIGHT,
+                };
+                let w = match shape.get(3) {
+                    Some(Dimension::Fixed(d)) if *d > 0 => *d as u32,
+                    _ => ANGLE_DST_WIDTH,
+                };
                 (h, w)
-            } else {
-                (ANGLE_DST_HEIGHT, ANGLE_DST_WIDTH)
             }
-        } else {
-            (ANGLE_DST_HEIGHT, ANGLE_DST_WIDTH)
+            None => (ANGLE_DST_HEIGHT, ANGLE_DST_WIDTH),
         };
         self.dst_height = dst_height;
         self.dst_width = dst_width;
-
-        self.session = Some(session);
+        self.model = Some(model);
         Ok(())
     }
 
@@ -108,13 +100,7 @@ impl AngleNet {
     }
 
     fn get_angle(&mut self, img_src: &image::RgbImage) -> Result<Angle, OcrError> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or(OcrError::SessionNotInitialized)?;
-        if self.input_names.is_empty() {
-            return Err(OcrError::SessionNotInitialized);
-        }
+        let model = self.model.as_ref().ok_or(OcrError::SessionNotInitialized)?;
 
         let angle_img = image::imageops::resize(
             img_src,
@@ -125,19 +111,19 @@ impl AngleNet {
 
         let input_tensors =
             OcrUtils::subtract_mean_normalize(&angle_img, &MEAN_VALUES, &NORM_VALUES);
-        let input_tensor = Tensor::from_array(input_tensors)?;
+        let shape = [1usize, 3, self.dst_height as usize, self.dst_width as usize];
+        let (raw, _offset) = input_tensors.into_raw_vec_and_offset();
+        let input_tensor = NdTensor::from_data(shape, raw);
 
-        let outputs = session.run(inputs![self.input_names[0].as_str() => input_tensor])?;
-        Self::score_to_angle(&outputs, ANGLE_COLS)
+        let output = model.run_one(input_tensor.into(), None)?;
+        let score_tensor: Tensor<f32> = output
+            .try_into()
+            .map_err(|_| OcrError::InvalidModel("方向分类输出不是 f32 张量".into()))?;
+        let scores: Vec<f32> = score_tensor.iter().copied().collect();
+        Ok(Self::score_to_angle(&scores, ANGLE_COLS))
     }
 
-    fn score_to_angle(
-        output_tensor: &SessionOutputs,
-        angle_cols: usize,
-    ) -> Result<Angle, OcrError> {
-        let (_, red_data) = output_tensor.iter().next().ok_or(OcrError::EmptyOutput)?;
-        let (_, src_data) = red_data.try_extract_tensor::<f32>()?;
-
+    fn score_to_angle(src_data: &[f32], angle_cols: usize) -> Angle {
         let mut angle = Angle::default();
         let mut max_value = f32::MIN;
         let mut angle_index = 0i32;
@@ -151,6 +137,6 @@ impl AngleNet {
 
         angle.index = angle_index;
         angle.score = max_value;
-        Ok(angle)
+        angle
     }
 }

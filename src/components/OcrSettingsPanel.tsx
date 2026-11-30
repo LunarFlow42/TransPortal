@@ -14,7 +14,7 @@ export const OcrSettingsPanel: React.FC<{ disabled?: boolean }> = ({ disabled = 
   const { status, error, loading, refresh } = useOcrStatus();
   const language = useAppStore((state) => state.ocrLanguage);
   const engineId = useAppStore((state) => state.ocrEngine);
-  const lastOcrBenchmarkMs = useAppStore((state) => state.lastOcrBenchmarkMs);
+  const lastBenchmark = useAppStore((state) => state.lastOcrBenchmark);
   const ocrPictureDefaultView = useAppStore((state) => state.ocrPictureDefaultView);
   const setLanguage = useAppStore((state) => state.setOcrLanguage);
   const setEngine = useAppStore((state) => state.setOcrEngine);
@@ -23,12 +23,11 @@ export const OcrSettingsPanel: React.FC<{ disabled?: boolean }> = ({ disabled = 
   const [changing, setChanging] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [benchmarking, setBenchmarking] = useState(false);
-  const [benchmarkResult, setBenchmarkResult] = useState<number | null>(null);
   const [progress, setProgress] = useState<OcrInstallProgress | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const active = status?.engines.find((engine) => engine.id === engineId);
   const isOnnx = engineId === 'onnx';
-  const busy = disabled || changing || installing || Boolean(status?.onnx.installing);
+  const busy = disabled || changing || benchmarking || installing || Boolean(status?.onnx.installing);
 
   const options = isOnnx
     ? [{ value: 'auto', label: t('settings.ocr.mixedLang') }]
@@ -50,8 +49,7 @@ export const OcrSettingsPanel: React.FC<{ disabled?: boolean }> = ({ disabled = 
   const runBenchmark = async () => {
     setBenchmarking(true);
     try {
-      const ms = await benchmarkOcr();
-      setBenchmarkResult(ms);
+      await benchmarkOcr();
     } catch (e) {
       console.error(e);
     } finally {
@@ -184,26 +182,21 @@ export const OcrSettingsPanel: React.FC<{ disabled?: boolean }> = ({ disabled = 
         )}
 
         {installing && (
-          <div role="status" className="flex flex-col gap-1.5 text-[11px] text-[var(--muted)]">
-            <div
-              className="h-1.5 overflow-hidden rounded-full bg-[var(--surface-3)]"
-              role="progressbar"
+          <div className="flex flex-col gap-1.5 text-[11px] text-[var(--muted)]">
+            <progress
+              className="tp-progress"
               aria-label={t('settings.ocr.title')}
-              aria-valuenow={percent}
-              aria-valuemin={0}
-              aria-valuemax={100}
-            >
-              <div
-                className="h-full bg-gradient-to-r from-[var(--accent-a)] to-[var(--accent-b)]"
-                style={{ width: `${percent}%` }}
-              />
-            </div>
-            {progress?.stage === 'downloading'
-              ? t('settings.ocr.downloadingModel', {
-                  downloaded: sizeLabel(progress.downloaded),
-                  total: sizeLabel(progress.total),
-                })
-              : t('settings.ocr.verifyingModel')}
+              max={100}
+              value={progress?.stage === 'downloading' ? percent : undefined}
+            />
+            <span className="tabular-nums">
+              {progress?.stage === 'downloading'
+                ? t('settings.ocr.downloadingModel', {
+                    downloaded: sizeLabel(progress.downloaded),
+                    total: sizeLabel(progress.total),
+                  })
+                : t('settings.ocr.verifyingModel')}
+            </span>
           </div>
         )}
 
@@ -221,22 +214,20 @@ export const OcrSettingsPanel: React.FC<{ disabled?: boolean }> = ({ disabled = 
               tip={t('settings.ocr.benchmarkHint')}
               className="text-[12px] font-medium text-[var(--text)]"
             />
-            {lastOcrBenchmarkMs != null && (
-              <span className="font-mono text-[11px] text-[var(--accent-b)]">
-                {t('settings.ocr.lastBenchmark', { ms: lastOcrBenchmarkMs })}
+            {lastBenchmark?.config.engine === engineId && (lastBenchmark.config.language ?? 'auto') === language && (
+              <span role="status" className="text-xs tabular-nums text-[var(--text)]">
+                {t('settings.ocr.benchmarkResult', { ms: lastBenchmark.median_ms, warmup: lastBenchmark.warmup_ms })}
               </span>
             )}
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] text-[var(--muted)]">
-              {benchmarkResult != null
-                ? t('settings.ocr.benchmarkResult', { ms: benchmarkResult })
-                : t('settings.ocr.benchmarkHint')}
+              {t('settings.ocr.benchmarkHint')}
             </span>
             <Button
               size="sm"
               variant="subtle"
-              disabled={busy || benchmarking}
+              disabled={busy || loading || !active?.available}
               onClick={() => void runBenchmark()}
             >
               {benchmarking ? (

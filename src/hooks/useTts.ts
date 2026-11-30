@@ -2,12 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TtsInstallProgress, TtsInstallStatus } from '../types';
-import { playPronunciation } from '../utils/audio';
 
 export function useTtsStatus() {
   const [status, setStatus] = useState<TtsInstallStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [progress, setProgress] = useState<TtsInstallProgress | null>(null);
   const sequence = useRef(0);
 
@@ -18,10 +18,10 @@ export function useTtsStatus() {
       const next = await invoke<TtsInstallStatus>('tts_status');
       if (request === sequence.current) {
         setStatus(next);
-        setError(null);
+        setStatusError(null);
       }
     } catch (err) {
-      if (request === sequence.current) setError(String(err));
+      if (request === sequence.current) setStatusError(String(err));
     } finally {
       if (request === sequence.current) setLoading(false);
     }
@@ -41,7 +41,8 @@ export function useTtsStatus() {
   }, [refresh]);
 
   const install = useCallback(async () => {
-    setError(null);
+    setActionError(null);
+    setProgress({ stage: 'preparing', file: '', downloaded: 0, total: 0 });
     const channel = new Channel<TtsInstallProgress>();
     channel.onmessage = (p) => {
       setProgress(p);
@@ -49,39 +50,33 @@ export function useTtsStatus() {
 
     try {
       await invoke('install_onnx_tts', { onProgress: channel });
-      setProgress(null);
       await refresh();
     } catch (err) {
-      setError(String(err));
+      setActionError(String(err));
+    } finally {
       setProgress(null);
-      throw err;
     }
   }, [refresh]);
 
   const deleteTts = useCallback(async () => {
-    setError(null);
+    setActionError(null);
+    setLoading(true);
     try {
       await invoke('delete_onnx_tts');
       await refresh();
     } catch (err) {
-      setError(String(err));
-      throw err;
+      setActionError(String(err));
+      setLoading(false);
     }
   }, [refresh]);
 
-  const previewVoice = useCallback((voiceId: string, speed = 1.0) => {
-    const sampleText = 'Welcome to TransPortal, your local translation assistant.';
-    playPronunciation(sampleText, null, () => {}, { voice: voiceId, speed });
-  }, []);
-
   return {
     status,
-    error,
+    error: actionError ?? statusError,
     loading,
     progress,
     refresh,
     install,
     deleteTts,
-    previewVoice,
   };
 }

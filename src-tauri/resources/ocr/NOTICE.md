@@ -20,16 +20,10 @@ No quantization or training is performed by TransPortal.
   decoding: adapted locally from `paddle-ocr-rs` 0.6.1, by mg-chao and contributors, Apache-2.0;
   license in `licenses/LICENSE-paddle-ocr-rs.txt`.
   Source: https://crates.io/crates/paddle-ocr-rs/0.6.1
-- ONNX Runtime 1.31.1 CPU: Microsoft and contributors, MIT. Its unchanged
-  `LICENSE-ONNXRuntime.txt` and `ThirdPartyNotices.txt` are installed alongside
-  each platform's runtime binary. Official NuGet package:
-  https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.31.1
-- Rust ONNX Runtime wrapper: `ort` / `ort-sys` 2.0.0-rc.15, MIT OR Apache-2.0.
-  MIT license in `licenses/LICENSE-ort-MIT.txt`. Source: https://github.com/pykeio/ort
-- Dynamic library loading: `libloading` 0.9.1, ISC; license in
-  `licenses/LICENSE-libloading.txt`. Source: https://github.com/nagisa/rust_libloading
+- Pure-Rust ONNX inference engine: `rten` 0.28, MIT OR Apache-2.0.
+  MIT license in `licenses/LICENSE-rten-MIT.txt`.
+  Source: https://github.com/robertknight/rten
 
-Runtime archives are only used for installation. Debug symbols, headers and
-unused libraries are not distributed. Artifact sizes and checksums in the
-manifest identify every distributed model and runtime file. Upstream brand
-names describe compatibility and provenance, not endorsement.
+No external C/C++ ONNX Runtime binary or telemetry SDK is bundled or loaded.
+Artifact sizes and checksums in the manifest identify every distributed model
+file. Upstream brand names describe compatibility and provenance, not endorsement.

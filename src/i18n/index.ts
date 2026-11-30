@@ -17,9 +17,16 @@ export const getInitialLanguage = (): 'zh-CN' | 'en-US' => {
   }
 };
 
+const syncDocumentLang = (lang: string) => {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = lang;
+  }
+};
+
 export const setAppLanguage = (lang: 'zh-CN' | 'en-US') => {
   try {
     localStorage.setItem(STORAGE_KEY, lang);
+    syncDocumentLang(lang);
     void i18n.changeLanguage(lang);
   } catch (err) {
     console.error('Failed to persist app language:', err);
@@ -31,9 +38,12 @@ export const resources = {
   'en-US': { translation: enUS },
 } as const;
 
+const initialLang = getInitialLanguage();
+syncDocumentLang(initialLang);
+
 void i18n.use(initReactI18next).init({
   resources,
-  lng: getInitialLanguage(),
+  lng: initialLang,
   fallbackLng: 'zh-CN',
   interpolation: {
     escapeValue: false,

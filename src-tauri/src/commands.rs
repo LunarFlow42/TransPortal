@@ -366,12 +366,13 @@ pub async fn install_onnx_tts(
     on_progress: tauri::ipc::Channel<crate::core::tts::assets::InstallProgress>,
 ) -> Result<(), String> {
     let tts = app.state::<crate::core::tts::TtsService>();
-    tts.install(&move |progress| {
-        let _ = on_progress.send(progress);
-    })
-    .await?;
+    let result = tts
+        .install(&move |progress| {
+            let _ = on_progress.send(progress);
+        })
+        .await;
     let _ = app.emit("transportal://tts-assets-changed", ());
-    Ok(())
+    result.map(|_| ())
 }
 
 #[tauri::command]
@@ -533,8 +534,12 @@ pub fn show_region_window(app: AppHandle, id: u64) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn benchmark_ocr(app: AppHandle) -> Result<u64, String> {
-    app.state::<crate::core::ocr::OcrService>().benchmark()
+pub async fn benchmark_ocr(app: AppHandle) -> Result<crate::core::ocr::OcrBenchmark, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<crate::core::ocr::OcrService>().benchmark()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

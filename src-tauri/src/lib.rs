@@ -267,15 +267,9 @@ pub fn run() {
             ));
 
             let tts_data = app.path().app_data_dir()?.join("tts");
-            let tts_ocr_runtime_dir = Some(
-                ocr_assets
-                    .shared_runtime_dir()
-                    .unwrap_or_else(|_| ocr_assets.install_dir()),
-            );
             let tts_assets = std::sync::Arc::new(core::tts::assets::TtsAssets::new(
                 tts_data.clone(),
                 tts_data.join("downloads"),
-                tts_ocr_runtime_dir,
             ));
             app.manage(core::tts::TtsService::new(tts_assets.clone()));
 

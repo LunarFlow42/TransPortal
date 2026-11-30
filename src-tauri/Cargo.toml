@@ -41,8 +41,9 @@ redb = "5"
 csv = "1"
 lru = "0.19"
 misaki-rs = { version = "0.11", default-features = false }
-# Pin the pre-release Rust API and match the bundled ONNX Runtime 1.31.1 ABI.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-31"] }
+# Pure-Rust ONNX inference engine for both PP-OCRv6 and Kokoro TTS (no C++ runtime, no telemetry).
+rten = { version = "0.28", default-features = false, features = ["onnx_format", "fft"] }
+rten-tensor = "0.28"
 ndarray = "0.17"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "tiff"] }
 imageproc = { version = "0.27", default-features = false }
@@ -50,11 +51,8 @@ geo-clipper = "0.9"
 geo-types = "0.7"
 clipper-sys = "0.8"
 base64 = "0.23"
-libloading = "0.9"
 sha2 = "0.11"
-zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
-tar = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -115,3 +113,15 @@ lto = true
 opt-level = "z"
 panic = "abort"
 strip = true
+
+# Keep the desktop shell small, but let LLVM vectorize the OCR/TTS inference kernels.
+[profile.release.package.rten]
+opt-level = 3
+[profile.release.package.rten-gemm]
+opt-level = 3
+[profile.release.package.rten-tensor]
+opt-level = 3
+[profile.release.package.rten-vecmath]
+opt-level = 3
+[profile.release.package.rten-simd]
+opt-level = 3

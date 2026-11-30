@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use transportal_lib::core::ocr::assets::{OnnxAssets, current_platform, manifest};
+use transportal_lib::core::ocr::assets::{OnnxAssets, manifest};
 use transportal_lib::core::ocr::onnx::OnnxOcrEngine;
 use transportal_lib::core::ocr::{OcrEngine, OcrImage};
 
@@ -26,8 +26,7 @@ async fn main() -> Result<(), String> {
     let cache = option(&args, "--cache-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| project.join("target/onnx-downloads"));
-    let platform = option(&args, "--platform").unwrap_or_else(current_platform);
-    let assets = Arc::new(OnnxAssets::for_platform(None, destination, cache, platform));
+    let assets = Arc::new(OnnxAssets::new(None, destination, cache));
 
     if args.first().map(String::as_str) == Some("prepare") {
         let path = assets

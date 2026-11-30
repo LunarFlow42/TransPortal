@@ -1,4 +1,4 @@
-//! Local neural Text-To-Speech (TTS) subsystem powered by Kokoro-82M ONNX.
+//! Local neural Text-To-Speech (TTS) subsystem powered by Kokoro-82M ONNX via RTen.
 
 pub mod assets;
 pub mod cache;
@@ -17,6 +17,8 @@ pub struct TtsService {
     pub assets: Arc<TtsAssets>,
     pub engine: Arc<KokoroEngine>,
     pub cache: Arc<AudioLruCache>,
+    // Deletion must invalidate both caches and unlink files as one operation.
+    assets_in_use: tokio::sync::RwLock<()>,
 }
 
 impl TtsService {
@@ -27,6 +29,7 @@ impl TtsService {
             assets,
             engine,
             cache,
+            assets_in_use: Default::default(),
         }
     }
 
@@ -35,18 +38,23 @@ impl TtsService {
     }
 
     pub fn voices(&self) -> Vec<VoiceInfo> {
-        self.assets.status().voices
+        assets::manifest().voice_infos()
     }
 
     pub async fn install(
         &self,
         progress: &(dyn Fn(InstallProgress) + Send + Sync),
     ) -> Result<PathBuf, String> {
+        let _in_use = self.assets_in_use.read().await;
         self.assets.install(progress).await
     }
 
     pub fn delete(&self) -> Result<(), String> {
-        // Release session and clear cache before removing files to ensure Windows handles are freed.
+        let _exclusive = self
+            .assets_in_use
+            .try_write()
+            .map_err(|_| "正在安装或朗读，请稍后再卸载。")?;
+        // Release loaded model and clear cache before removing files to ensure Windows handles are freed.
         self.engine.release();
         self.cache.clear();
         self.assets.delete()
@@ -58,21 +66,21 @@ impl TtsService {
         voice: &str,
         speed: f32,
     ) -> Result<Vec<u8>, TtsError> {
+        let _in_use = self.assets_in_use.read().await;
         let cache_key = AudioCacheKey::new(text, voice, speed);
         if let Some(cached) = self.cache.get(&cache_key) {
             return Ok(cached);
         }
 
-        let is_british = voice.starts_with("bf_") || voice.starts_with("bm_");
-        let chunker = SentenceChunker::global();
-        let chunks = chunker.chunk_and_tokenize(text, is_british)?;
-
         let engine = self.engine.clone();
-        let voice_string = voice.to_string();
+        let voice = voice.to_owned();
+        let text = text.to_owned();
 
-        // Run CPU-intensive ONNX inference on a blocking thread pool
+        // Run CPU-intensive inference on a blocking thread pool
         let wav_bytes = tokio::task::spawn_blocking(move || {
-            engine.synthesize_chunks(chunks, &voice_string, speed)
+            let is_british = voice.starts_with("bf_") || voice.starts_with("bm_");
+            let chunks = SentenceChunker::global().chunk_and_tokenize(&text, is_british)?;
+            engine.synthesize_chunks(chunks, &voice, speed)
         })
         .await
         .map_err(|e| TtsError::Inference(format!("Tokio spawn_blocking 调度失败: {e}")))??;

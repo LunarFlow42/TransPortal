@@ -33,6 +33,13 @@ pub struct OcrStatus {
     pub translate_shortcut_error: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct OcrBenchmark {
+    pub config: OcrConfig,
+    pub warmup_ms: u64,
+    pub median_ms: u64,
+}
+
 #[derive(Default)]
 struct SessionState {
     next_id: u64,
@@ -250,30 +257,45 @@ impl OcrService {
         ))
     }
 
-    pub fn benchmark(&self) -> Result<u64, String> {
-        let _inference = self.inference.lock().unwrap();
+    pub fn benchmark(&self) -> Result<OcrBenchmark, String> {
+        // A settings benchmark should not queue behind a user's screenshot.
+        let _inference = self
+            .inference
+            .try_lock()
+            .map_err(|_| "OCR 正在使用中，请稍后再测速。")?;
         let (engine, config) = self.registry.snapshot()?;
-        let width = 320u32;
-        let height = 80u32;
-        let mut rgba = vec![255u8; width as usize * height as usize * 4];
-        for y in 20..60 {
-            for x in 20..300 {
-                if (x % 24 < 12) && (y % 8 < 5) {
-                    let idx = (y * width + x) as usize * 4;
-                    rgba[idx] = 0;
-                    rgba[idx + 1] = 0;
-                    rgba[idx + 2] = 0;
-                }
-            }
-        }
+        let sample = image::load_from_memory(include_bytes!(
+            "../../../tests/fixtures/ocr/english-light.png"
+        ))
+        .map_err(|e| format!("无法读取 OCR 测速样图：{e}"))?
+        .into_rgba8();
         let image = OcrImage {
-            width,
-            height,
-            rgba: &rgba,
+            width: sample.width(),
+            height: sample.height(),
+            rgba: sample.as_raw(),
         };
-        let start = Instant::now();
-        let _ = engine.recognize(image, config.language.as_deref())?;
-        Ok(start.elapsed().as_millis() as u64)
+        // The first real recognition warms lazy model loads, native language packs
+        // and the executor. The IPC result is the median of three warm calls (ms).
+        let recognize = || -> Result<u64, String> {
+            let start = Instant::now();
+            let result = engine.recognize(image, config.language.as_deref())?;
+            let ms = start.elapsed().as_millis() as u64;
+            if result.text.trim().is_empty() {
+                return Err("当前引擎未能识别英文测速样图。".into());
+            }
+            Ok(ms)
+        };
+        let warmup_ms = recognize()?;
+        let mut samples = [0; 3];
+        for elapsed in &mut samples {
+            *elapsed = recognize()?;
+        }
+        samples.sort_unstable();
+        Ok(OcrBenchmark {
+            config,
+            warmup_ms,
+            median_ms: samples[1],
+        })
     }
 
     pub fn show_start_error(&self, app: &AppHandle, mode: OcrMode, error: String) {

@@ -9,8 +9,6 @@ pub use types::{Angle, OcrError, OcrResult, Point, ScaleParam, TextBlock, TextBo
 use angle_net::AngleNet;
 use crnn_net::CrnnNet;
 use db_net::DbNet;
-use ort::environment::Environment;
-use ort::session::builder::SessionBuilder;
 use std::collections::HashMap;
 use utils::OcrUtils;
 
@@ -38,59 +36,28 @@ impl PpOcrEngine {
 
     pub fn init_models(
         &mut self,
-        environment: &Environment,
         det_path: &str,
         cls_path: &str,
         rec_path: &str,
-        num_thread: usize,
     ) -> Result<(), OcrError> {
-        self.db_net
-            .init_model(environment, det_path, num_thread, None)?;
-        self.angle_net
-            .init_model(environment, cls_path, num_thread, None)?;
-        self.crnn_net
-            .init_model(environment, rec_path, num_thread, None)?;
-        Ok(())
-    }
-
-    pub fn init_models_custom(
-        &mut self,
-        environment: &Environment,
-        det_path: &str,
-        cls_path: &str,
-        rec_path: &str,
-        builder_fn: fn(SessionBuilder) -> ort::Result<SessionBuilder>,
-    ) -> Result<(), OcrError> {
-        self.db_net
-            .init_model(environment, det_path, 0, Some(builder_fn))?;
-        self.angle_net
-            .init_model(environment, cls_path, 0, Some(builder_fn))?;
-        self.crnn_net
-            .init_model(environment, rec_path, 0, Some(builder_fn))?;
+        self.db_net.init_model(det_path)?;
+        self.angle_net.init_model(cls_path)?;
+        self.crnn_net.init_model(rec_path)?;
         Ok(())
     }
 
     /// Official v6 exports use BGR input and ship their CTC dictionary separately.
-    /// Keep the older initializers intact for historical v4/v5 benchmarks.
     pub fn init_models_v6(
         &mut self,
-        environment: &Environment,
         model_paths: [&str; 3],
         character_dict_path: &str,
-        builder_fn: fn(SessionBuilder) -> ort::Result<SessionBuilder>,
     ) -> Result<(), OcrError> {
         let [det_path, cls_path, rec_path] = model_paths;
-        self.db_net
-            .init_model(environment, det_path, 0, Some(builder_fn))?;
+        self.db_net.init_model(det_path)?;
         self.db_net.use_ppocr_v6();
-        self.angle_net
-            .init_model(environment, cls_path, 0, Some(builder_fn))?;
-        self.crnn_net.init_model_with_dictionary(
-            environment,
-            rec_path,
-            character_dict_path,
-            builder_fn,
-        )?;
+        self.angle_net.init_model(cls_path)?;
+        self.crnn_net
+            .init_model_with_dictionary(rec_path, character_dict_path)?;
         Ok(())
     }
 

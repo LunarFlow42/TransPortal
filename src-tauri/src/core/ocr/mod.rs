@@ -11,7 +11,7 @@ pub mod registry;
 mod workflow;
 
 use serde::{Deserialize, Serialize};
-pub use workflow::{OcrService, OcrStatus};
+pub use workflow::{OcrBenchmark, OcrService, OcrStatus};
 
 pub const OCR_EVENT: &str = "transportal://ocr";
 

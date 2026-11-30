@@ -4,6 +4,7 @@ import { useAppStore } from '../store/useAppStore';
 let currentAudio: HTMLAudioElement | null = null;
 let currentBlobUrl: string | null = null;
 let isSpeaking = false;
+let playbackRequest = 0;
 
 /**
  * Whether audio pronunciation is actively playing.
@@ -23,7 +24,10 @@ export function isAudioPlaying(): boolean {
 
 /** Stop any pronunciation currently playing (audio element or speech synthesis). */
 export function stopPronunciation(): void {
+  // A cancelled synthesis can still return WAV bytes after a newer preview starts.
+  playbackRequest++;
   if (currentAudio) {
+    currentAudio.onplaying = null;
     currentAudio.onended = null;
     currentAudio.onerror = null;
     currentAudio.pause();
@@ -51,7 +55,13 @@ export function playPronunciation(
   word: string,
   audioUrl: string | null | undefined,
   onEnd: () => void,
-  options?: { voice?: string; speed?: number },
+  options?: {
+    voice?: string;
+    speed?: number;
+    onPlaying?: () => void;
+    /** A settings preview must surface local errors instead of playing another engine. */
+    onKokoroError?: (error: unknown) => void;
+  },
 ): void {
   stopPronunciation();
 
@@ -60,24 +70,29 @@ export function playPronunciation(
   const speed = options?.speed ?? state.ttsSpeed ?? 1.0;
   const ttsEngine = state.ttsEngine;
 
-  if (ttsEngine === 'kokoro_onnx') {
-    void invoke<ArrayBuffer>('tts_synthesize', {
+  if (options?.onKokoroError || ttsEngine === 'kokoro_onnx') {
+    const request = playbackRequest;
+    const fail = (error: unknown) => {
+      if (request !== playbackRequest) return;
+      if (options?.onKokoroError) {
+        options.onKokoroError(error);
+        return;
+      }
+      console.warn('[TransPortal TTS] Local pronunciation failed, falling back:', error);
+      fallbackPronunciation(word, audioUrl, onEnd, voice);
+    };
+    void invoke<ArrayBuffer | number[]>('tts_synthesize', {
       text: word,
       voice,
       speed,
     })
       .then((buffer) => {
-        playWavBuffer(buffer, onEnd, (err) => {
-          // If blob playback somehow fails, fall back to remote or Web Speech
-          console.warn('[TransPortal TTS] Blob playback failed, falling back:', err);
-          fallbackPronunciation(word, audioUrl, onEnd, voice);
-        });
+        if (request !== playbackRequest) return;
+        // Tauri's postMessage fallback can serialize raw IPC responses as a byte array.
+        const bytes = Array.isArray(buffer) ? Uint8Array.from(buffer).buffer : buffer;
+        playWavBuffer(bytes, onEnd, fail, options?.onPlaying);
       })
-      .catch((err) => {
-        // Fallback gracefully on UnsupportedLanguageOrEmpty or missing model
-        console.warn('[TransPortal TTS] Neural synthesis failed, falling back:', err);
-        fallbackPronunciation(word, audioUrl, onEnd, voice);
-      });
+      .catch(fail);
     return;
   }
 
@@ -87,7 +102,8 @@ export function playPronunciation(
 function playWavBuffer(
   buffer: ArrayBuffer,
   onEnd: () => void,
-  onError: (err?: unknown) => void,
+  onError: (error: unknown) => void,
+  onPlaying?: () => void,
 ): void {
   const blob = new Blob([buffer], { type: 'audio/wav' });
   const blobUrl = URL.createObjectURL(blob);
@@ -96,30 +112,17 @@ function playWavBuffer(
   const audio = new Audio(blobUrl);
   currentAudio = audio;
 
-  const finish = () => {
-    if (currentAudio === audio) {
-      currentAudio = null;
-    }
-    if (currentBlobUrl === blobUrl) {
-      URL.revokeObjectURL(blobUrl);
-      currentBlobUrl = null;
-    }
-    onEnd();
+  const settle = (callback: () => void) => {
+    if (currentAudio !== audio) return;
+    currentAudio = null;
+    currentBlobUrl = null;
+    URL.revokeObjectURL(blobUrl);
+    callback();
   };
-
-  const fail = (err?: unknown) => {
-    if (currentAudio === audio) {
-      currentAudio = null;
-    }
-    if (currentBlobUrl === blobUrl) {
-      URL.revokeObjectURL(blobUrl);
-      currentBlobUrl = null;
-    }
-    onError(err);
-  };
-
-  audio.onended = finish;
-  audio.onerror = (e) => fail(e);
+  const fail = (error: unknown) => settle(() => onError(error));
+  audio.onplaying = onPlaying ?? null;
+  audio.onended = () => settle(onEnd);
+  audio.onerror = () => fail(audio.error?.message || `MediaError ${audio.error?.code ?? 'unknown'}`);
   void audio.play().catch(fail);
 }
 

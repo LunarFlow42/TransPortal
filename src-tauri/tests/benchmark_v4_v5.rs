@@ -5,23 +5,6 @@ use transportal_lib::core::ocr::ppocr::PpOcrEngine;
 #[test]
 fn benchmark_ppocr_v4_vs_v5() {
     let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let dll_path = base_dir
-        .join("resources/ocr-bundle/ppocr-v4-fp32-ort-1.22.0/windows-x86_64/onnxruntime.dll");
-    if !dll_path.exists() {
-        println!(
-            "ONNX Runtime DLL not found at {:?}, skipping benchmark",
-            dll_path
-        );
-        return;
-    }
-
-    let environment = ort::init_from(&dll_path)
-        .expect("ONNX Runtime loading failed")
-        .with_name("TransPortal Benchmark")
-        .with_telemetry(false)
-        .build()
-        .expect("ONNX Runtime environment initialization failed");
-
     let v4_det = base_dir.join(
         "resources/ocr-bundle/ppocr-v4-fp32-ort-1.22.0/windows-x86_64/ch_PP-OCRv4_det_mobile.onnx",
     );
@@ -46,22 +29,18 @@ fn benchmark_ppocr_v4_vs_v5() {
     let mut v4_engine = PpOcrEngine::new();
     v4_engine
         .init_models(
-            &environment,
             v4_det.to_str().unwrap(),
             v4_cls.to_str().unwrap(),
             v4_rec.to_str().unwrap(),
-            4,
         )
         .expect("PP-OCRv4 init failed");
 
     let mut v5_engine = PpOcrEngine::new();
     v5_engine
         .init_models(
-            &environment,
             v5_det.to_str().unwrap(),
             v5_cls.to_str().unwrap(),
             v5_rec.to_str().unwrap(),
-            4,
         )
         .expect("PP-OCRv5 init failed");
 
@@ -78,14 +57,12 @@ fn benchmark_ppocr_v4_vs_v5() {
             .expect("Failed to open image")
             .to_rgb8();
 
-        // Warm up / Run v4
         let t0 = Instant::now();
         let res_v4 = v4_engine
             .detect_angle_rollback(&rgb, 16, 1024, 0.5, 0.3, 1.6, true, false, 0.75)
             .expect("v4 detection failed");
         let v4_time = t0.elapsed();
 
-        // Warm up / Run v5
         let t1 = Instant::now();
         let res_v5 = v5_engine
             .detect_angle_rollback(&rgb, 16, 1024, 0.5, 0.3, 1.6, true, false, 0.75)
@@ -126,7 +103,7 @@ fn benchmark_ppocr_v4_vs_v5() {
             v4_avg_score * 100.0,
             res_v4.text_blocks.len()
         );
-        println!("            识别结果: {}", v4_text.join(", "));
+        println!("            内容: {:?}", v4_text);
 
         println!(
             " [PP-OCRv5] 耗时: {:>6.2} ms | 平均置信度: {:>5.1}% | 文本块数: {}",
@@ -134,16 +111,7 @@ fn benchmark_ppocr_v4_vs_v5() {
             v5_avg_score * 100.0,
             res_v5.text_blocks.len()
         );
-        println!("            识别结果: {}", v5_text.join(", "));
-
-        let speedup =
-            (v4_time.as_secs_f64() - v5_time.as_secs_f64()) / v4_time.as_secs_f64() * 100.0;
-        let score_diff = (v5_avg_score - v4_avg_score) * 100.0;
-        println!(
-            " --> 差异分析: 耗时变动 {:+.1}%, 置信度变动 {:+.2}%",
-            speedup, score_diff
-        );
+        println!("            内容: {:?}", v5_text);
     }
-
     println!("\n==========================================================================\n");
 }

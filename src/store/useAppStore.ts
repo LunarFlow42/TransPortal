@@ -21,6 +21,7 @@ import type {
   ShortcutActionId,
   OcrEngineId,
   OcrConfig,
+  OcrBenchmark,
   TextIntent,
   PictureTranslation,
   MonitorUpdate,
@@ -88,7 +89,7 @@ interface AppState {
   autoPronounce: boolean;
   ocrEngine: OcrEngineId;
   ocrLanguage: string;
-  lastOcrBenchmarkMs: number | null;
+  lastOcrBenchmark: OcrBenchmark | null;
   settingsError: string | null;
   pinned: boolean;
   theme: ThemeMode;
@@ -209,7 +210,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   autoPronounce: true,
   ocrEngine: 'windows',
   ocrLanguage: 'auto',
-  lastOcrBenchmarkMs: null,
+  lastOcrBenchmark: null,
   settingsError: null,
   pinned: false,
   theme: 'system',
@@ -369,10 +370,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   benchmarkOcr: async () => {
+    set({ lastOcrBenchmark: null });
     try {
-      const ms = await invoke<number>('benchmark_ocr');
-      set({ lastOcrBenchmarkMs: ms, settingsError: null });
-      return ms;
+      const result = await invoke<OcrBenchmark>('benchmark_ocr');
+      set({ lastOcrBenchmark: result, settingsError: null });
+      return result.median_ms;
     } catch (error) {
       set({ settingsError: String(error) });
       throw error;
@@ -495,9 +497,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyOcrEvent: (event) => {
     if (!isNewOcrEvent(event, get().lastOcrEvent)) return;
     set({ lastOcrEvent: event });
-    if (event.elapsed_ms != null) {
-      set({ lastOcrBenchmarkMs: event.elapsed_ms });
-    }
     if (event.stage === 'cancelled') {
       pictureRequest++;
       set({ ocr: null, ocrPictureBusy: false, ocrPictureTranslation: null });

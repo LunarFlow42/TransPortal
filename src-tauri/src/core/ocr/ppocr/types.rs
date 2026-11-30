@@ -3,13 +3,15 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum OcrError {
-    #[error("ONNX Runtime 错误：{0}")]
-    Ort(#[from] ort::Error),
+    #[error("模型加载失败：{0}")]
+    ModelLoad(#[from] rten::LoadError),
+    #[error("模型推理失败：{0}")]
+    Inference(#[from] rten::RunError),
     #[error("IO 错误：{0}")]
     Io(#[from] std::io::Error),
     #[error("图像处理错误：{0}")]
     Image(#[from] image::ImageError),
-    #[error("ONNX 会话未初始化")]
+    #[error("OCR 模型会话未初始化")]
     SessionNotInitialized,
     #[error("模型元数据缺失：{0}")]
     MetadataNotFound(String),
@@ -19,12 +21,6 @@ pub enum OcrError {
     EmptyOutput,
     #[error("图像数据无效：{0}")]
     InvalidImage(String),
-}
-
-impl From<ort::Error<ort::session::builder::SessionBuilder>> for OcrError {
-    fn from(error: ort::Error<ort::session::builder::SessionBuilder>) -> Self {
-        Self::Ort(error.into())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

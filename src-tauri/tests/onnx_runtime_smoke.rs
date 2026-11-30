@@ -1,18 +1,18 @@
 //! Opt-in real inference using existing assets; never downloads or modifies them.
 //! Set TRANSPORTAL_ONNX_SMOKE_DATA_DIR to the app data directory containing ocr/
-//! and tts/. Set TRANSPORTAL_ONNX_SMOKE_TTS_FIRST=1 to test TTS-first startup.
+//! and tts/ (Kokoro FP16 and voices). Set TRANSPORTAL_ONNX_SMOKE_TTS_FIRST=1 for TTS-first startup.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use transportal_lib::core::ocr::assets::{OnnxAssets, current_platform, manifest};
+use transportal_lib::core::ocr::assets::OnnxAssets;
 use transportal_lib::core::ocr::onnx::OnnxOcrEngine;
 use transportal_lib::core::ocr::{OcrEngine, OcrImage};
+use transportal_lib::core::tts::TtsService;
 use transportal_lib::core::tts::assets::TtsAssets;
-use transportal_lib::core::tts::chunker::SentenceChunker;
-use transportal_lib::core::tts::engine::{KokoroEngine, SAMPLE_RATE};
+use transportal_lib::core::tts::engine::SAMPLE_RATE;
 
-#[test]
-fn installed_engines_share_runtime_and_reload_sessions() {
+#[tokio::test]
+async fn installed_engines_run_and_reload_sessions() {
     let Some(data_dir) = std::env::var_os("TRANSPORTAL_ONNX_SMOKE_DATA_DIR") else {
         eprintln!("Set TRANSPORTAL_ONNX_SMOKE_DATA_DIR to run real OCR/TTS inference.");
         return;
@@ -24,14 +24,13 @@ fn installed_engines_share_runtime_and_reload_sessions() {
         ocr_root.clone(),
         ocr_root.join("downloads"),
     )));
-    let tts = KokoroEngine::new(Arc::new(TtsAssets::new(
+    let tts = TtsService::new(Arc::new(TtsAssets::new(
         data_dir.join("tts"),
         data_dir.join("tts/downloads"),
-        Some(ocr_root.join(&manifest().id).join(current_platform())),
     )));
-    let fixture =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ocr/english-light.png");
-    let image = image::open(fixture).unwrap().into_rgba8();
+    let image = image::load_from_memory(include_bytes!("fixtures/ocr/english-light.png"))
+        .unwrap()
+        .into_rgba8();
 
     let recognize = || {
         let result = ocr
@@ -48,30 +47,45 @@ fn installed_engines_share_runtime_and_reload_sessions() {
         assert_eq!(compact, "LocalOCRsmoketest.Translatethisscreenshot.");
         assert!(!result.blocks.is_empty());
     };
-    let synthesize = || {
-        let chunks = SentenceChunker::global()
-            .chunk_and_tokenize("Local ONNX smoke test.", false)
-            .unwrap();
+    let synthesize = async || {
         let wav = tts
-            .synthesize_chunks(chunks, "af_heart", 1.0)
-            .expect("real TTS inference failed");
-        assert!(wav.len() > 44);
+            .synthesize(
+                "Welcome to TransPortal, your local translation assistant.",
+                "af_heart",
+                1.0,
+            )
+            .await
+            .expect("FP16 settings preview");
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(&wav[24..28], &SAMPLE_RATE.to_le_bytes());
-        assert!(wav[44..].iter().any(|&byte| byte != 0));
+        let pcm = &wav[44..];
+        assert_eq!(&wav[40..44], &(pcm.len() as u32).to_le_bytes());
+        let samples = pcm.len() / 2;
+        assert!(
+            samples >= 2 * SAMPLE_RATE as usize,
+            "preview cut short: {samples} samples"
+        );
+        assert!(
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .any(|p| i16::from_le_bytes(*p).unsigned_abs() > 256),
+            "preview is silent"
+        );
+        eprintln!("FP16 preview: {samples} samples at {SAMPLE_RATE} Hz");
     };
 
     for _ in 0..2 {
         if std::env::var_os("TRANSPORTAL_ONNX_SMOKE_TTS_FIRST").is_some() {
-            synthesize();
+            synthesize().await;
             recognize();
         } else {
             recognize();
-            synthesize();
+            synthesize().await;
         }
-        // Both sessions are dropped before the next cycle; the shared
-        // environment must remain alive so `ort` can create new sessions.
+        // Release both models between cycles to verify clean reload without C runtime state.
         ocr.release();
-        tts.release();
+        tts.engine.release();
+        tts.cache.clear();
     }
 }

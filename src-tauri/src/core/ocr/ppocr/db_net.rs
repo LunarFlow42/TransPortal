@@ -2,11 +2,8 @@ use super::types::{OcrError, Point, ScaleParam, TextBox};
 use super::utils::OcrUtils;
 use geo_clipper::{Clipper, EndType, JoinType};
 use geo_types::{Coord, LineString, Polygon};
-use ort::environment::Environment;
-use ort::inputs;
-use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
-use ort::session::{Session, SessionOutputs};
-use ort::value::Tensor;
+use rten::Model;
+use rten_tensor::{AsView, NdTensor, Tensor};
 use std::cmp::Ordering;
 
 const MEAN_VALUES: [f32; 3] = [0.485 * 255.0, 0.456 * 255.0, 0.406 * 255.0];
@@ -16,12 +13,20 @@ const NORM_VALUES: [f32; 3] = [
     1.0 / (0.225 * 255.0),
 ];
 
-#[derive(Debug)]
 pub struct DbNet {
-    session: Option<Session>,
-    input_names: Vec<String>,
+    model: Option<Model>,
     use_bgr: bool,
     use_dilation: bool,
+}
+
+impl std::fmt::Debug for DbNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbNet")
+            .field("loaded", &self.model.is_some())
+            .field("use_bgr", &self.use_bgr)
+            .field("use_dilation", &self.use_dilation)
+            .finish()
+    }
 }
 
 struct DbPostprocess {
@@ -40,8 +45,7 @@ impl Default for DbNet {
 impl DbNet {
     pub fn new() -> Self {
         Self {
-            session: None,
-            input_names: Vec::new(),
+            model: None,
             use_bgr: false,
             use_dilation: true,
         }
@@ -52,28 +56,12 @@ impl DbNet {
         self.use_dilation = false;
     }
 
-    pub fn init_model(
-        &mut self,
-        environment: &Environment,
-        path: &str,
-        num_thread: usize,
-        builder_fn: Option<fn(SessionBuilder) -> ort::Result<SessionBuilder>>,
-    ) -> Result<(), OcrError> {
-        let builder = Session::builder(environment)?;
-        let mut builder = match builder_fn {
-            Some(custom) => custom(builder)?,
-            None => builder
-                .with_optimization_level(GraphOptimizationLevel::Level2)?
-                .with_intra_threads(num_thread)?
-                .with_inter_threads(num_thread)?,
-        };
-        let session = builder.commit_from_file(path)?;
-        self.input_names = session
-            .inputs()
-            .iter()
-            .map(|input| input.name().to_string())
-            .collect();
-        self.session = Some(session);
+    pub fn init_model(&mut self, path: &str) -> Result<(), OcrError> {
+        let model = Model::load_file(path)?;
+        if model.input_ids().is_empty() || model.output_ids().is_empty() {
+            return Err(OcrError::InvalidModel("检测模型缺少输入或输出节点".into()));
+        }
+        self.model = Some(model);
         self.use_bgr = false;
         self.use_dilation = true;
         Ok(())
@@ -97,13 +85,7 @@ impl DbNet {
             return Ok(Vec::new());
         }
 
-        let session = self
-            .session
-            .as_mut()
-            .ok_or(OcrError::SessionNotInitialized)?;
-        if self.input_names.is_empty() {
-            return Err(OcrError::SessionNotInitialized);
-        }
+        let model = self.model.as_ref().ok_or(OcrError::SessionNotInitialized)?;
 
         let src_resize = image::imageops::resize(
             img_src,
@@ -117,12 +99,23 @@ impl DbNet {
         } else {
             OcrUtils::subtract_mean_normalize(&src_resize, &MEAN_VALUES, &NORM_VALUES)
         };
-        let tensor = Tensor::from_array(input_tensors)?;
+        let shape = [
+            1usize,
+            3,
+            src_resize.height() as usize,
+            src_resize.width() as usize,
+        ];
+        let (raw, _offset) = input_tensors.into_raw_vec_and_offset();
+        let tensor = NdTensor::from_data(shape, raw);
 
-        let outputs = session.run(inputs![self.input_names[0].as_str() => tensor])?;
+        let output = model.run_one(tensor.into(), None)?;
+        let pred_tensor: Tensor<f32> = output
+            .try_into()
+            .map_err(|_| OcrError::InvalidModel("检测输出不是 f32 张量".into()))?;
+        let pred_data: Vec<f32> = pred_tensor.iter().copied().collect();
 
         let text_boxes = Self::get_text_boxes_core(
-            &outputs,
+            pred_data,
             src_resize.height(),
             src_resize.width(),
             scale,
@@ -138,7 +131,7 @@ impl DbNet {
     }
 
     fn get_text_boxes_core(
-        output_tensor: &SessionOutputs,
+        pred_data: Vec<f32>,
         rows: u32,
         cols: u32,
         s: &ScaleParam,
@@ -146,10 +139,6 @@ impl DbNet {
     ) -> Result<Vec<TextBox>, OcrError> {
         let max_side_thresh = 3.0f32;
         let mut rs_boxes = Vec::new();
-
-        let (_, red_data) = output_tensor.iter().next().ok_or(OcrError::EmptyOutput)?;
-        let (_, pred_slice) = red_data.try_extract_tensor::<f32>()?;
-        let pred_data: Vec<f32> = pred_slice.to_vec();
 
         let cbuf_data: Vec<u8> = pred_data
             .iter()
