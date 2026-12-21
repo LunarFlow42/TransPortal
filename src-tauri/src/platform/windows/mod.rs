@@ -14,6 +14,7 @@ mod selection;
 mod size_move;
 mod system;
 mod uia;
+pub(super) mod webview_cache;
 mod wgc;
 mod window;
 

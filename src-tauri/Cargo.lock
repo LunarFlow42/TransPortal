@@ -5630,6 +5630,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "webview2-com",
  "windows",
  "windows-collections",
  "windows-future",

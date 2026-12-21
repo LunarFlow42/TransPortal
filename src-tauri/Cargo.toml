@@ -55,6 +55,8 @@ sha2 = "0.11"
 flate2 = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Already used by Tauri/Wry; access its supported, selective cache-clearing API.
+webview2-com = "0.39.1"
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
@@ -106,15 +108,15 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 debug = 0
 opt-level = 2
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+# Optimize release builds for runtime performance with parallel code generation.
 [profile.release]
-codegen-units = 1
-lto = true
-opt-level = "z"
+codegen-units = 16
+lto = "thin"
+opt-level = 3
 panic = "abort"
 strip = true
 
-# Keep the desktop shell small, but let LLVM vectorize the OCR/TTS inference kernels.
+# Keep OCR/TTS inference kernels explicitly optimized for speed.
 [profile.release.package.rten]
 opt-level = 3
 [profile.release.package.rten-gemm]

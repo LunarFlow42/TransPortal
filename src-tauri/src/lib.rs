@@ -247,7 +247,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ));
-    platform::with_shortcut_plugin(builder)
+    platform::with_webview_cache(platform::with_shortcut_plugin(builder))
         .setup(|app| {
             // Manage core services immediately before any slow I/O or window calls
             let ocr_data = app.path().app_data_dir()?.join("ocr");

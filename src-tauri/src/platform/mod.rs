@@ -26,6 +26,8 @@ pub mod placement;
 pub mod selection;
 pub mod shortcuts;
 pub mod system;
+#[cfg(any(test, target_os = "windows"))]
+mod webview_cache;
 pub mod window;
 
 #[cfg(target_os = "linux")]
@@ -107,6 +109,18 @@ pub fn with_shortcut_plugin<R: tauri::Runtime>(builder: tauri::Builder<R>) -> ta
         builder
     } else {
         builder.plugin(tauri_plugin_global_shortcut::Builder::new().build())
+    }
+}
+
+/// Maintain Windows browser caches without touching persistent site/app data.
+pub fn with_webview_cache<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    #[cfg(target_os = "windows")]
+    {
+        builder.plugin(windows::webview_cache::init())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
     }
 }
 

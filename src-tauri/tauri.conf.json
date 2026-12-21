@@ -67,6 +67,13 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost; media-src 'self' blob: https:; connect-src 'self' ipc: http://ipc.localhost; font-src 'self' data:"
     }
   },
+  "plugins": {
+    "webview-cache": {
+      "enabled": true,
+      "maxBytes": 33554432,
+      "checkIntervalSecs": 1800
+    }
+  },
   "bundle": {
     "active": true,
     "resources": {
