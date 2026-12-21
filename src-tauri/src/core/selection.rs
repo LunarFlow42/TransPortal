@@ -30,10 +30,64 @@ pub struct CaptureOutcome {
     pub bounds: Option<SelectionBounds>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn target() -> SelectionTarget {
+        SelectionTarget {
+            window: 12,
+            process: 7,
+            focus: 3,
+        }
+    }
+
+    #[test]
+    fn replacement_ticket_is_consumed_even_if_the_transport_cannot_acknowledge() {
+        let mut state = SelectionState {
+            next: 1,
+            captured: Some((1, target(), "original".into())),
+        };
+        assert!(state.take(99).is_none());
+        let attempt = state.take(1).unwrap();
+        assert_eq!(attempt.1, "original");
+        // A platform error may arrive after input was sent; the same ticket cannot retry.
+        assert!(state.take(1).is_none());
+    }
+
+    #[test]
+    fn copy_requires_the_same_window_and_field_even_inside_one_process() {
+        assert!(unchanged_target(&target(), Some(target())));
+        assert!(!unchanged_target(&target(), None));
+        let mut changed = target();
+        changed.window += 1;
+        assert!(!unchanged_target(&target(), Some(changed)));
+        let mut changed = target();
+        changed.focus += 1;
+        assert!(!unchanged_target(&target(), Some(changed)));
+    }
+}
+
 #[derive(Default)]
 struct SelectionState {
     next: u64,
     captured: Option<(u64, SelectionTarget, String)>,
+}
+
+impl SelectionState {
+    fn take(&mut self, token: u64) -> Option<(SelectionTarget, String)> {
+        if !self
+            .captured
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == token)
+        {
+            return None;
+        }
+        self.captured.take().map(|(_, target, text)| (target, text))
+    }
+}
+
+fn unchanged_target(expected: &SelectionTarget, actual: Option<SelectionTarget>) -> bool {
+    actual.is_some_and(|actual| expected.matches(&actual))
 }
 
 pub struct SelectionService {
@@ -237,12 +291,17 @@ impl SelectionService {
         let _operation = self.operation.try_lock().ok()?;
         let content = self.platform.read_compositor_selection(process).ok()?;
         let text = normalize(&content.text);
-        (!text.is_empty()).then_some(CaptureOutcome {
-            text,
-            method: CaptureMethod::AtSpi,
-            error: None,
-            replace_token: None,
-            bounds: content.bounds,
+        (!text.is_empty()).then(|| {
+            self.record(
+                CaptureOutcome {
+                    text,
+                    method: CaptureMethod::AtSpi,
+                    error: None,
+                    replace_token: None,
+                    bounds: content.bounds,
+                },
+                None,
+            )
         })
     }
 
@@ -287,6 +346,7 @@ impl SelectionService {
             .platform
             .foreground()
             .filter(|target| target.window == window);
+        let target = target?;
         if baseline == 0 {
             return Some(self.record(
                 failure("无法确认本次复制内容，请重新选择文字后重试。"),
@@ -295,10 +355,7 @@ impl SelectionService {
         }
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(500) {
-            if let (Some(target), Some(current)) = (&target, self.platform.foreground())
-                && current.window != target.window
-                && current.process != target.process
-            {
+            if !unchanged_target(&target, self.platform.foreground()) {
                 return None;
             }
             let revision = self.clipboard.revision();
@@ -316,28 +373,10 @@ impl SelectionService {
                         replace_token: None,
                         bounds: None,
                     },
-                    target,
+                    Some(target),
                 ));
             }
             std::thread::sleep(Duration::from_millis(15));
-        }
-
-        // Fallback: If sequence number didn't change (e.g. host app debounced the 2nd
-        // copy or baseline was sampled after the sequence incremented),
-        // read whatever is currently on the clipboard.
-        if let Ok(text) = self.clipboard.read_text(app)
-            && !text.trim().is_empty()
-        {
-            return Some(self.record(
-                CaptureOutcome {
-                    text: text.trim().into(),
-                    method: CaptureMethod::Clipboard,
-                    error: None,
-                    replace_token: None,
-                    bounds: None,
-                },
-                target,
-            ));
         }
 
         Some(self.record(
@@ -351,24 +390,20 @@ impl SelectionService {
             .operation
             .try_lock()
             .map_err(|_| "正在处理上一次取词或替换。")?;
-        let (_, target, expected) = self
-            .state
-            .lock()
-            .unwrap()
-            .captured
-            .clone()
-            .filter(|(id, _, _)| *id == token)
-            .ok_or("取词已过期，请重新选择要替换的文字。")
-            .map_err(String::from)?;
         if text.trim().is_empty() || text.chars().count() > 100_000 {
             return Err("译文为空或过长，无法替换。".into());
         }
         let owner = app
             .get_webview_window(SHELL_LABEL)
             .ok_or("译文窗口不可用。")?;
+        let (target, expected) = self
+            .state
+            .lock()
+            .unwrap()
+            .take(token)
+            .ok_or("取词已过期，请重新选择要替换的文字。")?;
         self.platform
             .replace(app, &owner, &target, &expected, text)?;
-        self.state.lock().unwrap().captured = None;
         Ok(())
     }
 }

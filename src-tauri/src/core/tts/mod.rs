@@ -18,7 +18,7 @@ pub struct TtsService {
     pub engine: Arc<KokoroEngine>,
     pub cache: Arc<AudioLruCache>,
     // Deletion must invalidate both caches and unlink files as one operation.
-    assets_in_use: tokio::sync::RwLock<()>,
+    assets_in_use: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl TtsService {
@@ -66,26 +66,79 @@ impl TtsService {
         voice: &str,
         speed: f32,
     ) -> Result<Vec<u8>, TtsError> {
-        let _in_use = self.assets_in_use.read().await;
         let cache_key = AudioCacheKey::new(text, voice, speed);
-        if let Some(cached) = self.cache.get(&cache_key) {
-            return Ok(cached);
-        }
-
+        let cache = self.cache.clone();
         let engine = self.engine.clone();
         let voice = voice.to_owned();
         let text = text.to_owned();
 
         // Run CPU-intensive inference on a blocking thread pool
-        let wav_bytes = tokio::task::spawn_blocking(move || {
+        self.with_worker_lease(move || {
+            if let Some(cached) = cache.get(&cache_key) {
+                return Ok(cached);
+            }
             let is_british = voice.starts_with("bf_") || voice.starts_with("bm_");
             let chunks = SentenceChunker::global().chunk_and_tokenize(&text, is_british)?;
-            engine.synthesize_chunks(chunks, &voice, speed)
+            let wav = engine.synthesize_chunks(chunks, &voice, speed)?;
+            cache.put(cache_key, wav.clone());
+            Ok(wav)
         })
         .await
-        .map_err(|e| TtsError::Inference(format!("Tokio spawn_blocking 调度失败: {e}")))??;
+    }
 
-        self.cache.put(cache_key, wav_bytes.clone());
-        Ok(wav_bytes)
+    async fn with_worker_lease<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, TtsError> + Send + 'static,
+    ) -> Result<T, TtsError> {
+        let lease = self.assets_in_use.clone().read_owned().await;
+        // Cancelling the IPC waiter does not stop spawn_blocking. Its lease
+        // must cover inference and cache publication on the worker itself.
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            work()
+        })
+        .await
+        .map_err(|e| TtsError::Inference(format!("Tokio spawn_blocking 调度失败: {e}")))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_release_a_running_workers_asset_lease() {
+        let service = Arc::new(TtsService::new(Arc::new(TtsAssets::new(
+            PathBuf::from("unused-tts-assets"),
+            PathBuf::from("unused-tts-cache"),
+        ))));
+        let worker_service = service.clone();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            worker_service
+                .with_worker_lease(move || {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        running.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let blocked = service.assets_in_use.try_write().is_err();
+        release.send(()).unwrap();
+        assert!(
+            blocked,
+            "uninstall must wait for the actual worker after its caller cancels"
+        );
+        let _exclusive = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            service.assets_in_use.write(),
+        )
+        .await
+        .unwrap();
     }
 }

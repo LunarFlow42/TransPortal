@@ -587,12 +587,12 @@ pub fn restore(app: &AppHandle, config: ShortcutConfig) -> Result<ShortcutConfig
     Ok(config)
 }
 
-pub fn set_double_copy_enabled(app: &AppHandle, enabled: bool) {
-    let _ = set_shortcut(
+pub fn set_double_copy_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    set_shortcut(
         app,
         ShortcutAction::DoubleCopy,
         if enabled { "Ctrl+C+C" } else { "" },
-    );
+    )
 }
 
 pub fn set_ink_translate_key(key: &str) {

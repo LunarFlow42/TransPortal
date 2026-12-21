@@ -15,6 +15,19 @@ use crate::platform::{PlatformSystem, PlatformWindow};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+/// Allocate an application-wide, retry-stable term for a settings webview session.
+#[tauri::command]
+pub fn settings_writer_epoch(
+    writer: String,
+    window: tauri::WebviewWindow,
+    service: State<'_, crate::core::settings_sync::SettingsWriterEpochs>,
+) -> Result<u64, String> {
+    if window.label() != "settings" {
+        return Err("只有设置窗口可以登记 writer 会话。".into());
+    }
+    service.claim(&writer)
+}
+
 /// IPC command wrapper around [`classify_intent`].
 #[tauri::command]
 pub fn detect_intent(text: String) -> IntentResult {
@@ -577,8 +590,8 @@ pub async fn download_eccedict(
 }
 
 #[tauri::command]
-pub fn set_double_copy_enabled(enabled: bool, app: AppHandle) {
-    crate::core::shortcut::set_double_copy_enabled(&app, enabled);
+pub fn set_double_copy_enabled(enabled: bool, app: AppHandle) -> Result<(), String> {
+    crate::core::shortcut::set_double_copy_enabled(&app, enabled)
 }
 
 #[tauri::command]

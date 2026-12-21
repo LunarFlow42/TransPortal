@@ -537,16 +537,13 @@ impl LookupService {
             if ids.len() != entries.len() {
                 return Err("source order must list every source".to_string());
             }
-
-            let mut ordered = Vec::with_capacity(entries.len());
+            let mut seen = std::collections::HashSet::new();
             for id in ids {
-                let index = entries
-                    .iter()
-                    .position(|entry| entry.id == id)
-                    .ok_or_else(|| format!("unknown dictionary source: {id}"))?;
-                ordered.push(entries.remove(index));
+                if !seen.insert(id) || !entries.iter().any(|entry| entry.id == id) {
+                    return Err(format!("unknown or repeated dictionary source: {id}"));
+                }
             }
-            *entries = ordered;
+            entries.sort_by_key(|entry| ids.iter().position(|id| entry.id == id));
         }
         self.invalidate_cache();
         Ok(())
@@ -938,6 +935,41 @@ fn split_pos(text: &str) -> (String, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_source_orders_never_remove_working_sources() {
+        let dir = crate::core::dictionary::test_support::TestDirectory::new();
+        let (service, _) = service(&dir, false);
+        let original: Vec<_> = service.sources().into_iter().map(|s| s.id).collect();
+        for bad in [
+            vec!["youdao", "youdao", "local_eccedict"],
+            vec!["google", "missing", "youdao"],
+        ] {
+            assert!(
+                service
+                    .set_source_order(&bad.into_iter().map(String::from).collect::<Vec<_>>())
+                    .is_err()
+            );
+            assert_eq!(
+                service
+                    .sources()
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>(),
+                original
+            );
+        }
+        let reordered: Vec<_> = original.iter().rev().cloned().collect();
+        service.set_source_order(&reordered).unwrap();
+        assert_eq!(
+            service
+                .sources()
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            reordered
+        );
+    }
     use crate::core::dictionary::test_support::{TestDirectory, row};
     use serde_json::json;
 

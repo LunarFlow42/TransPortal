@@ -137,39 +137,34 @@ impl SelectionOps for LinuxSelection {
                 return Err("Input authorization was superseded".into());
             }
             input.take();
+            let _ = super::gestures::set_remote_input_authorized(false);
         }
         let session = super::remote_desktop::KeyboardSession::authorize(&|| {
             self.generation.load(Ordering::Acquire) != generation
         })?;
-        if let Err(error) = super::gestures::set_remote_input_authorized(true) {
-            drop(session);
-            return Err(error);
-        }
         let mut input = self.input.lock().map_err(|error| error.to_string())?;
         if self.generation.load(Ordering::Acquire) != generation {
-            drop(input);
-            let _ = super::gestures::set_remote_input_authorized(false);
             return Err("Input authorization was superseded".into());
         }
+        super::gestures::set_remote_input_authorized(true)?;
         *input = Some(session);
         Ok(())
     }
     fn revoke_input(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        let _ = super::gestures::set_remote_input_authorized(false);
         if let Ok(mut input) = self.input.lock() {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            let _ = super::gestures::set_remote_input_authorized(false);
             input.take();
         }
     }
     fn input_authorized(&self) -> bool {
-        let authorized = self
-            .input
-            .lock()
-            .is_ok_and(|input| input.as_ref().is_some_and(|session| session.active()));
-        if !authorized {
-            let _ = super::gestures::set_remote_input_authorized(false);
-        }
-        authorized
+        self.input.lock().is_ok_and(|input| {
+            let authorized = input.as_ref().is_some_and(|session| session.active());
+            if !authorized {
+                let _ = super::gestures::set_remote_input_authorized(false);
+            }
+            authorized
+        })
     }
     fn requires_focus(&self) -> bool {
         true // The GTK fallback needs focus.

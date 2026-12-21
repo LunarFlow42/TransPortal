@@ -235,6 +235,7 @@ pub fn run() {
         .manage(selection::SelectionService::default())
         .manage(ocr::region::RegionService::default())
         .manage(ocr::monitor::MonitorService::default())
+        .manage(crate::core::settings_sync::SettingsWriterEpochs::default())
         // `single-instance` must be the first plugin registered.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             focus_shell(app);
@@ -342,6 +343,7 @@ pub fn run() {
             commands::set_shortcut_recording,
             commands::shortcut_status,
             commands::finish_startup_checks,
+            commands::settings_writer_epoch,
             commands::retry_shortcuts,
             commands::integrity_status,
             commands::verify_integrity,

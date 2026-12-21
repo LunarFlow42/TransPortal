@@ -8,6 +8,7 @@ pub mod intent;
 pub mod learning;
 pub mod ocr;
 pub mod selection;
+pub mod settings_sync;
 pub mod shell;
 pub mod shortcut;
 pub mod translation;
