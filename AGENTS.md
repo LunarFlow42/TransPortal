@@ -39,9 +39,9 @@ Backend (`src-tauri/`):
 3. **双端全量测试**：执行 `cargo test` 业务核心单测 + `pnpm test`（确保所有测试文件 100% 绿色通过）。
 4. **前端打包与分包审查**：运行 `pnpm build`，确保 Rolldown / Vite 构建无 500kB 超标警告，主浮层维持轻量轻灵（~130 kB）。
 
-### 核心能效与安全红线
+### 核心能效与提交规范
 - **严禁无故修改 `Cargo.toml`**：只要不修改 `Cargo.toml`，增量检查与编译仅需 **~1 秒**。改动 `Cargo.toml` 或清理 target 会触发全量依赖元数据重新扫描（耗时 ~3 分钟）。
-- **禁止 Agent 自动执行 Git Push**：可以且鼓励在本地进行规范的原子化 `git commit`。推送（Git Push）由开发者人工掌控，严禁 Agent 自动执行 `git push`。
+- **要求合理的本地原子化 `git commit`**：完成一个独立功能点、修复或重构并通过 Level 2 质量闭环后，应按语义边界及时创建清晰、原子化的本地 `git commit`（使用 Conventional Commits 风格，不把无关改动混在同一个提交中，不提交临时/调试文件）。推送（`git push`）仍由开发者人工执行，严禁 Agent 自动执行 `git push`。
 
 ## Anti-Regression & GSD Workflow (防功能回退规范)
 
