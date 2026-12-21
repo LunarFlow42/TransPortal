@@ -27,23 +27,36 @@ export const CaptureDiagnosticsPanel: React.FC<{ bare?: boolean }> = ({ bare = f
   const [showRaw, setShowRaw] = useState(false);
 
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mounted = useRef(false);
+  const snapshotRequest = useRef(0);
+  const debugRequest = useRef(0);
+  const debugQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const testing = useRef(false);
+  const testRequest = useRef(0);
 
   const fetchDiagnostics = async () => {
+    const request = ++snapshotRequest.current;
     try {
       const [res, isEnabled] = await Promise.all([
         invoke<CaptureDiagnostics | null>('get_capture_diagnostics'),
         invoke<boolean>('is_capture_debug_enabled'),
       ]);
+      if (!mounted.current || request !== snapshotRequest.current) return;
       if (res) setDiagnostics(res);
       setDebugEnabled(isEnabled);
     } catch (err) {
-      setError(String(err));
+      if (mounted.current && request === snapshotRequest.current) setError(String(err));
     }
   };
 
   const handleToggleDebug = async (checked: boolean) => {
+    const request = ++debugRequest.current;
+    snapshotRequest.current++;
     try {
-      await invoke('set_capture_debug_enabled', { enabled: checked });
+      const call = debugQueue.current.catch(() => {}).then(() => invoke('set_capture_debug_enabled', { enabled: checked }));
+      debugQueue.current = call;
+      await call;
+      if (!mounted.current || request !== debugRequest.current) return;
       setDebugEnabled(checked);
       if (!checked) {
         setFeedback(t('settings.capture.debugDisabledNotice'));
@@ -53,13 +66,16 @@ export const CaptureDiagnosticsPanel: React.FC<{ bare?: boolean }> = ({ bare = f
       }
       setTimeout(() => setFeedback(null), 3000);
     } catch (err) {
-      setError(String(err));
+      if (mounted.current && request === debugRequest.current) setError(String(err));
     }
   };
 
   useEffect(() => {
+    mounted.current = true;
     void fetchDiagnostics();
     return () => {
+      mounted.current = false;
+      snapshotRequest.current++; debugRequest.current++; testRequest.current++;
       if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
     };
   }, []);
@@ -155,22 +171,28 @@ export const CaptureDiagnosticsPanel: React.FC<{ bare?: boolean }> = ({ bare = f
   };
 
   const executeTestCapture = async () => {
+    if (!mounted.current || testing.current) return;
+    testing.current = true;
+    const request = ++testRequest.current;
+    snapshotRequest.current++;
     setLoading(true);
     setError(null);
     try {
       const res = await invoke<CaptureDiagnostics>('test_screen_capture', { delaySecs: 0 });
+      if (!mounted.current || request !== testRequest.current) return;
       setDiagnostics(res);
       setFeedback(t('settings.capture.successNotice'));
       setTimeout(() => setFeedback(null), 3000);
     } catch (err) {
-      setError(String(err));
+      if (mounted.current && request === testRequest.current) setError(String(err));
     } finally {
-      setLoading(false);
+      testing.current = false;
+      if (mounted.current && request === testRequest.current) setLoading(false);
     }
   };
 
   const startCountdownTest = () => {
-    if (countdown !== null) return;
+    if (countdownTimerRef.current !== null || countdown !== null || testing.current) return;
     setCountdown(3);
     let count = 3;
     countdownTimerRef.current = setInterval(() => {
@@ -179,6 +201,7 @@ export const CaptureDiagnosticsPanel: React.FC<{ bare?: boolean }> = ({ bare = f
         setCountdown(count);
       } else {
         if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+        countdownTimerRef.current = null;
         setCountdown(null);
         void executeTestCapture();
       }

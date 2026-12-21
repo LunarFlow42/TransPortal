@@ -277,9 +277,16 @@ export const Select: React.FC<{
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const root = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const pickerId = useId();
+  const available = !disabled && options.length > 0;
+  const expanded = open && available;
 
   useEffect(() => {
-    if (!open) return;
+    if (!available) setOpen(false);
+  }, [available]);
+
+  useEffect(() => {
+    if (!expanded) return;
     const onPointerDown = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -287,10 +294,10 @@ export const Select: React.FC<{
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [open]);
+  }, [expanded]);
 
   useEffect(() => {
-    if (open) {
+    if (expanded) {
       if (root.current) {
         const rect = root.current.getBoundingClientRect();
         const spaceBelow = window.innerHeight - rect.bottom;
@@ -300,11 +307,11 @@ export const Select: React.FC<{
       const currentIndex = options.findIndex((option) => option.value === value);
       setHighlightedIndex(currentIndex >= 0 ? currentIndex : 0);
     }
-  }, [open, options, value]);
+  }, [expanded, options, value]);
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (disabled) return;
-    if (!open) {
+    if (!available) return;
+    if (!expanded) {
       if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
         event.preventDefault();
         setOpen(true);
@@ -367,9 +374,10 @@ export const Select: React.FC<{
         ref={triggerRef}
         type="button"
         title={title}
-        disabled={disabled}
+        disabled={!available}
         aria-haspopup="listbox"
-        aria-expanded={open}
+        aria-expanded={expanded}
+        aria-controls={expanded ? pickerId : undefined}
         aria-label={ariaLabel}
         onClick={() => setOpen((previous) => !previous)}
         className={cn(
@@ -386,13 +394,14 @@ export const Select: React.FC<{
           className={cn(
             'shrink-0 text-[var(--muted)] transition-transform',
             SIZE_STYLES.chevron,
-            open && 'rotate-180',
+            expanded && 'rotate-180',
           )}
         />
       </button>
 
-      {open && (
+      {expanded && (
         <ul
+          id={pickerId}
           role="listbox"
           className={cn(
             'absolute z-50 max-h-60 w-max min-w-full overflow-y-auto rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--popover-bg)] shadow-[0_12px_32px_rgba(0,0,0,0.5)] backdrop-blur-xl',

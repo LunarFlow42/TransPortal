@@ -4,6 +4,7 @@ import type { PersistedSettings } from '../types';
 const SETTINGS_FILE = 'settings.json';
 
 let storePromise: Promise<Store> | null = null;
+let saveQueue: Promise<void> = Promise.resolve();
 
 function settingsStore(): Promise<Store> {
   if (!storePromise) {
@@ -123,11 +124,13 @@ export async function loadSettings(): Promise<Partial<PersistedSettings>> {
 export async function saveSettings(
   patch: Partial<PersistedSettings>,
 ): Promise<void> {
-  const store = await settingsStore();
-  await Promise.all(
-    Object.entries(patch).map(([key, value]) =>
-      value === undefined ? Promise.resolve() : store.set(key, value),
-    ),
-  );
-  await store.save();
+  const snapshot = structuredClone(patch);
+  const saving = saveQueue.catch(() => {}).then(async () => {
+    const store = await settingsStore();
+    await Promise.all(Object.entries(snapshot).map(([key, value]) =>
+      value === undefined ? Promise.resolve() : store.set(key, value)));
+    await store.save();
+  });
+  saveQueue = saving;
+  await saving;
 }

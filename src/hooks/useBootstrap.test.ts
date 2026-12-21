@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { emit } from '@tauri-apps/api/event';
-import { useBootstrap } from './useBootstrap';
+import { emit, listen } from '@tauri-apps/api/event';
+import { SETTINGS_CHANGED_EVENT, SETTINGS_SYNC_REQUEST_EVENT, useBootstrap } from './useBootstrap';
 import { useAppStore } from '../store/useAppStore';
 import { loadSettings, saveSettings } from '../store/persistence';
 import type { OcrConfig, PersistedSettings } from '../types';
@@ -24,13 +24,16 @@ vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
 vi.mock('../store/persistence', () => ({ loadSettings: vi.fn(), saveSettings: vi.fn() }));
 
 const cleanups: Array<() => void> = [];
+const broadcast = (settings: Partial<PersistedSettings>) => expect.objectContaining({
+  protocol: 1, settings: expect.objectContaining(settings),
+});
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((accept) => { resolve = accept; });
   return { promise, resolve };
 };
-const mount = () => {
-  useBootstrap(true);
+const mount = (persist = true) => {
+  useBootstrap(persist);
   const effect = lifecycle.effects[lifecycle.effects.length - 1];
   const cleanup = effect()!;
   cleanups.push(cleanup);
@@ -43,8 +46,15 @@ beforeEach(() => {
   useAppStore.setState(useAppStore.getInitialState());
   vi.mocked(loadSettings).mockReset().mockResolvedValue({});
   vi.mocked(saveSettings).mockReset().mockResolvedValue();
-  vi.mocked(emit).mockReset().mockResolvedValue();
+  vi.mocked(emit).mockReset().mockImplementation(async name => {
+    if (name === SETTINGS_SYNC_REQUEST_EVENT) {
+      const callback = vi.mocked(listen).mock.calls.find(([event]) => event === SETTINGS_CHANGED_EVENT)?.[1];
+      callback?.({ event: SETTINGS_CHANGED_EVENT, id: 1, payload: { protocol: 1, writer: 'test-writer', epoch: 1, revision: 0, settings: {} } });
+    }
+  });
+  vi.mocked(listen).mockReset().mockResolvedValue(() => {});
   vi.mocked(invoke).mockReset().mockImplementation(async (command, args) => {
+    if (command === 'settings_writer_epoch') return 1;
     if (command === 'get_ocr_config') return { engine: 'windows', language: null };
     if (command === 'set_ocr_config') return (args as { config: OcrConfig }).config;
     return undefined;
@@ -85,7 +95,7 @@ describe('shortcut settings startup', () => {
     await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
     expect(invoke).toHaveBeenCalledWith('set_shortcut', { action, accelerator: '' });
     expect(useAppStore.getState()[key]).toBe('');
-    expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', expect.objectContaining(patch));
+    expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', broadcast(patch));
     expect(saveSettings).not.toHaveBeenCalled();
     const commands = vi.mocked(invoke).mock.calls.map(([command]) => command);
     expect(commands.indexOf('set_shortcut')).toBeLessThan(commands.indexOf('finish_startup_checks'));
@@ -132,7 +142,7 @@ describe('automatic update preference startup', () => {
     mount();
     await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
     expect(useAppStore.getState().autoCheckUpdates).toBe(true);
-    expect(emit).toHaveBeenCalledWith('transportal://settings-changed', expect.objectContaining({ autoCheckUpdates: true }));
+    expect(emit).toHaveBeenCalledWith('transportal://settings-changed', broadcast({ autoCheckUpdates: true }));
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
@@ -141,7 +151,7 @@ describe('automatic update preference startup', () => {
     await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
     useAppStore.getState().setAutoCheckUpdates(false);
     expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ autoCheckUpdates: false });
-    expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', { autoCheckUpdates: false });
+    expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', broadcast({ autoCheckUpdates: false }));
 
     cleanups.splice(0).forEach((cleanup) => cleanup());
     useAppStore.setState(useAppStore.getInitialState());
@@ -151,7 +161,7 @@ describe('automatic update preference startup', () => {
     mount();
     await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
     expect(useAppStore.getState().autoCheckUpdates).toBe(false);
-    expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', expect.objectContaining({ autoCheckUpdates: false }));
+    expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', broadcast({ autoCheckUpdates: false }));
     expect(saveSettings).not.toHaveBeenCalled();
 
     useAppStore.getState().setAutoCheckUpdates(true);
@@ -159,11 +169,77 @@ describe('automatic update preference startup', () => {
   });
 });
 
+describe('settings pipeline field coverage', () => {
+  it('persists and broadcasts search-engine resets through the same writer', async () => {
+    vi.mocked(loadSettings).mockResolvedValue({ searchEngine: 'google' });
+    mount();
+    await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
+    expect(emit).toHaveBeenCalledWith('transportal://settings-changed', broadcast({ searchEngine: 'google' }));
+    await useAppStore.getState().resetToDefaults();
+    await vi.waitFor(() => expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ searchEngine: 'auto' })));
+    await vi.waitFor(() => expect(emit).toHaveBeenCalledWith('transportal://settings-changed', broadcast({ searchEngine: 'auto' })));
+  });
+
+  it('snapshots a nested queued broadcast before later mutations', async () => {
+    mount();
+    await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
+    const blocked = deferred<void>();
+    vi.mocked(emit).mockReturnValueOnce(blocked.promise);
+    useAppStore.getState().setTheme('dark');
+    useAppStore.getState().setOpenaiConfig({ model: 'snapshot-model' });
+    useAppStore.getState().openaiConfig.model = 'later-mutation';
+    blocked.resolve();
+    await vi.waitFor(() => expect(emit).toHaveBeenLastCalledWith('transportal://settings-changed', broadcast({
+      openaiConfig: expect.objectContaining({ model: 'snapshot-model' }),
+    })));
+  });
+});
+
 describe('OCR settings startup', () => {
+  it('recovers a broadcast missed before listener installation while disk is still stale', async () => {
+    const registration = deferred<() => void>();
+    let installed = false;
+    let receive: ((event: { event: string; id: number; payload: unknown }) => void) | undefined;
+    vi.mocked(loadSettings).mockResolvedValue({ targetLanguage: 'zh-CN' });
+    vi.mocked(listen).mockImplementation((_name, callback) => {
+      receive = callback as typeof receive;
+      return registration.promise.then(unlisten => { installed = true; return unlisten; });
+    });
+    vi.mocked(emit).mockImplementation(async (name) => {
+      // A writer has already confirmed/broadcast English, but its file save is
+      // delayed. Its current snapshot is available once a reader asks for it.
+      if (name === 'transportal://settings-sync-request' && installed) receive?.({
+        event: 'transportal://settings-changed', id: 1,
+        payload: { protocol: 1, writer: 'test-writer', epoch: 1, revision: 2, settings: { targetLanguage: 'en' } },
+      });
+    });
+    mount(false);
+    await emit('transportal://settings-changed', { targetLanguage: 'en' }); // Dropped before registration.
+    registration.resolve(() => {});
+    await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
+    expect(useAppStore.getState().targetLanguage).toBe('en');
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it('reader bootstrap cannot roll back a live update or re-register native settings', async () => {
+    const disk = deferred<Partial<PersistedSettings>>();
+    vi.mocked(loadSettings).mockReturnValueOnce(disk.promise);
+    mount(false);
+    const callback = vi.mocked(listen).mock.calls[0][1];
+    callback({ event: 'transportal://settings-changed', id: 1, payload: { protocol: 1, writer: 'test-writer', epoch: 1, revision: 2,
+      settings: { hotkey: '', theme: 'light', ocrEngine: 'onnx' } } });
+    disk.resolve({ hotkey: 'Alt+Q', theme: 'dark', ocrEngine: 'windows' });
+    await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
+    expect(useAppStore.getState()).toMatchObject({ hotkey: '', theme: 'light', ocrEngine: 'onnx' });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('get_ocr_config');
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
   it('waits for native restoration before enabling edits, then saves subsequent engine changes', async () => {
     const restore = deferred<OcrConfig>();
     vi.mocked(loadSettings).mockResolvedValue({ ocrEngine: 'onnx', ocrLanguage: 'auto' });
     vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'settings_writer_epoch') return 1;
       if (command === 'get_ocr_config') return { engine: 'windows', language: null };
       if (command === 'set_ocr_config') {
         const config = (args as { config: OcrConfig }).config;
@@ -182,8 +258,9 @@ describe('OCR settings startup', () => {
     restore.resolve({ engine: 'onnx', language: null });
     await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
     expect(invoke).toHaveBeenCalledWith('finish_startup_checks');
-    expect(emit).toHaveBeenCalledWith('transportal://settings-changed', {
+    expect(emit).toHaveBeenCalledWith('transportal://settings-changed', broadcast({
       provider: 'bing_free',
+      searchEngine: 'auto',
       openaiConfig: {
         api_key: '',
         base_url: 'https://api.openai.com/v1',
@@ -216,7 +293,7 @@ describe('OCR settings startup', () => {
       ttsEngine: 'kokoro_onnx',
       ttsVoice: 'af_heart',
       ttsSpeed: 1.0,
-    });
+    }));
     expect(saveSettings).not.toHaveBeenCalled();
     await useAppStore.getState().setOcrEngine('windows');
     expect(saveSettings).toHaveBeenCalledExactlyOnceWith({ ocrEngine: 'windows' });
@@ -227,13 +304,15 @@ describe('OCR settings startup', () => {
     const second = deferred<Partial<PersistedSettings>>();
     vi.mocked(loadSettings).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     const { effect, cleanup } = mount();
+    await vi.waitFor(() => expect(loadSettings).toHaveBeenCalledTimes(1));
     cleanup();
     cleanups.push(effect()!);
     first.resolve({ ocrEngine: 'onnx' });
     await first.promise;
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(lifecycle.initialized).not.toHaveBeenCalledWith(true);
-    expect(invoke).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith('finish_startup_checks');
+    expect(invoke).not.toHaveBeenCalledWith('set_ocr_config', expect.anything());
 
     second.resolve({});
     await vi.waitFor(() => expect(lifecycle.initialized).toHaveBeenCalledWith(true));
@@ -250,6 +329,17 @@ describe('OCR settings startup', () => {
     await useAppStore.getState().setOcrEngine('onnx');
     await vi.waitFor(() => expect(useAppStore.getState().settingsError).toContain('disk unavailable'));
     expect(useAppStore.getState().ocrEngine).toBe('onnx');
+  });
+
+  it('does not publish an unconfirmed default engine when native restoration fails', async () => {
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === 'settings_writer_epoch') return 1;
+      throw new Error('native configuration unavailable');
+    });
+    mount();
+    await vi.waitFor(() => expect(useAppStore.getState().settingsError).toContain('native configuration unavailable'));
+    expect(lifecycle.initialized).not.toHaveBeenCalledWith(true);
+    expect(emit).not.toHaveBeenCalledWith(SETTINGS_CHANGED_EVENT, expect.anything());
   });
 
   it('restores a disabled double-copy shortcut before startup checks and saves re-enabling it', async () => {

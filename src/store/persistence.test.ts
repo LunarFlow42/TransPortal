@@ -38,6 +38,31 @@ describe('persistent automatic update preference', () => {
 });
 
 describe('persistent OCR configuration', () => {
+  it('serializes complete writes, snapshots caller data, and recovers after a failed save', async () => {
+    const { store, data } = settingsFile();
+    let release!: () => void;
+    const firstWrite = new Promise<void>(accept => { release = accept; });
+    store.set.mockImplementationOnce(async (key, value) => {
+      await firstWrite;
+      data.set(key, value);
+    });
+    const { saveSettings } = await import('./persistence');
+    const first = saveSettings({ autoPronounce: false });
+    const config = { api_key: 'test', model: 'first' };
+    const second = saveSettings({ autoPronounce: true, openaiConfig: config });
+    config.model = 'changed after enqueue';
+    await vi.waitFor(() => expect(store.set).toHaveBeenCalledTimes(1));
+    expect(data.get('autoPronounce')).toBeUndefined();
+    release();
+    await Promise.all([first, second]);
+    expect(data.get('autoPronounce')).toBe(true);
+    expect(data.get('openaiConfig')).toMatchObject({ model: 'first' });
+    store.save.mockRejectedValueOnce(new Error('disk full'));
+    await expect(saveSettings({ theme: 'dark' })).rejects.toThrow('disk full');
+    await saveSettings({ theme: 'light' });
+    expect(data.get('theme')).toBe('light');
+  });
+
   it('round-trips cleared shortcuts without replacing them with defaults', async () => {
     const { store } = settingsFile({ ocrTextHotkey: 'Alt+Shift+C' });
     const { loadSettings, saveSettings } = await import('./persistence');

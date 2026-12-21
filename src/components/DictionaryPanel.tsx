@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { BookOpen, ChevronDown, ChevronUp, Download, Loader2, Upload } from 'lucide-react';
@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { Button, HoverTipText, IconButton, Pill, Switch } from './ui';
 import { cn } from '../utils/cn';
 import { saveSettings } from '../store/persistence';
-import { suppressAutoHide } from '../utils/autoHide';
+import { holdAutoHide } from '../utils/autoHide';
 import type { DictProgress, DictSourceInfo, DictStatus } from '../types';
 
 /** Format large entry counts in a locale-friendly way. */
@@ -33,7 +33,10 @@ export const DictionaryPanel: React.FC = () => {
   const isZh = i18n.language.startsWith('zh');
   const [status, setStatus] = useState<DictStatus | null>(null);
   const [sources, setSources] = useState<DictSourceInfo[]>([]);
-  const [busy, setBusy] = useState<'import' | 'download' | null>(null);
+  const [busy, setBusy] = useState<'import' | 'download' | 'sources' | null>(null);
+  const operation = useRef(false);
+  const mounted = useRef(false);
+  const refreshSequence = useRef(0);
   const [message, setMessage] = useState<string | null>(null);
   const [progress, setProgress] = useState<{
     downloaded: number;
@@ -41,44 +44,55 @@ export const DictionaryPanel: React.FC = () => {
   } | null>(null);
 
   const refresh = useCallback(async () => {
+    const request = ++refreshSequence.current;
     try {
       const [nextStatus, nextSources] = await Promise.all([
         invoke<DictStatus>('dict_status'),
         invoke<DictSourceInfo[]>('dict_sources'),
       ]);
-      setStatus(nextStatus);
-      setSources(nextSources);
+      if (mounted.current && request === refreshSequence.current) {
+        setStatus(nextStatus);
+        setSources(nextSources);
+      }
     } catch (error) {
-      setMessage(String(error));
+      if (mounted.current && request === refreshSequence.current) setMessage(String(error));
     }
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void refresh();
+    return () => { mounted.current = false; refreshSequence.current++; };
   }, [refresh]);
 
   /** Refetch sources and persist their enabled flags + order. */
   const refreshAndPersist = useCallback(async () => {
     const list = await invoke<DictSourceInfo[]>('dict_sources');
-    setSources(list);
+    if (mounted.current) setSources(list);
     await saveSettings({
       dictSources: list.map((source) => ({ id: source.id, enabled: source.enabled })),
     });
     await refresh();
   }, [refresh]);
 
-  const toggleSource = async (source: DictSourceInfo) => {
-    await invoke('set_dict_source_enabled', { id: source.id, enabled: !source.enabled });
-    await refreshAndPersist();
+  const updateSource = async (command: string, args: Record<string, unknown>) => {
+    if (operation.current) return;
+    operation.current = true;
+    setBusy('sources');
+    try { await invoke(command, args); await refreshAndPersist(); }
+    catch (error) { if (mounted.current) setMessage(String(error)); }
+    finally { operation.current = false; if (mounted.current) setBusy(null); }
   };
-
+  const toggleSource = (source: DictSourceInfo) => updateSource('set_dict_source_enabled', { id: source.id, enabled: !source.enabled });
   const moveSource = async (source: DictSourceInfo, delta: number) => {
-    await invoke('move_dict_source', { id: source.id, delta });
-    await refreshAndPersist();
+    await updateSource('move_dict_source', { id: source.id, delta });
   };
 
   const importCsv = async () => {
-    suppressAutoHide(120000);
+    if (operation.current) return;
+    operation.current = true;
+    setBusy('import');
+    const release = holdAutoHide();
     try {
       const selected = await open({
         multiple: false,
@@ -86,24 +100,28 @@ export const DictionaryPanel: React.FC = () => {
       });
       if (typeof selected !== 'string') return;
 
-      setBusy('import');
-      setMessage(t('settings.translation.importing'));
+      if (mounted.current) setMessage(t('settings.translation.importing'));
       const count = await invoke<number>('import_eccedict', { path: selected });
-      setMessage(t('settings.translation.importedCount', { count: formatCount(count, isZh) }));
+      if (mounted.current) setMessage(t('settings.translation.importedCount', { count: formatCount(count, isZh) }));
       await refresh();
     } catch (error) {
-      setMessage(String(error));
+      if (mounted.current) setMessage(String(error));
     } finally {
-      suppressAutoHide(1000);
-      setBusy(null);
+      release();
+      operation.current = false;
+      if (mounted.current) setBusy(null);
     }
   };
 
   const downloadFull = async () => {
+    if (operation.current) return;
+    operation.current = true;
+    let finished = false;
     setBusy('download');
     setMessage(t('settings.translation.downloadingDict'));
     const channel = new Channel<DictProgress>();
     channel.onmessage = (progress) => {
+      if (finished || !mounted.current) return;
       if (progress.stage === 'downloading') {
         setProgress({ downloaded: progress.downloaded, total: progress.total ?? null });
         const mb = (progress.downloaded / 1048576).toFixed(1);
@@ -124,13 +142,14 @@ export const DictionaryPanel: React.FC = () => {
 
     try {
       const count = await invoke<number>('download_eccedict', { onProgress: channel });
-      setMessage(t('settings.translation.importedCount', { count: formatCount(count, isZh) }));
+      if (mounted.current) setMessage(t('settings.translation.importedCount', { count: formatCount(count, isZh) }));
       await refresh();
     } catch (error) {
-      setMessage(String(error));
+      if (mounted.current) setMessage(String(error));
     } finally {
-      setProgress(null);
-      setBusy(null);
+      finished = true;
+      operation.current = false;
+      if (mounted.current) { setProgress(null); setBusy(null); }
     }
   };
 

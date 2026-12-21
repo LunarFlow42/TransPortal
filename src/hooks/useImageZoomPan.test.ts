@@ -14,7 +14,7 @@ vi.mock('react', async (importOriginal) => {
     useState: (initial: unknown) => {
       const currentIndex = stateStore.index++;
       if (stateStore.states.length <= currentIndex) {
-        stateStore.states[currentIndex] = initial;
+        stateStore.states[currentIndex] = typeof initial === 'function' ? initial() : initial;
       }
       const setState = (nextVal: unknown) => {
         stateStore.states[currentIndex] =
@@ -63,6 +63,15 @@ describe('useImageZoomPan', () => {
     // Valid scale
     hook.setScale(1.5);
     expect(stateStore.states[0]).toBe(1.5);
+  });
+
+  it('keeps initial and reset scales inside the configured range', () => {
+    const hook = useImageZoomPan({ minScale: 2, maxScale: 3, initialScale: 10 });
+    expect(hook.scale).toBe(3);
+    hook.resetZoom();
+    expect(stateStore.states[0]).toBe(2);
+    expect(stateStore.states[1]).toEqual({ x: 0, y: 0 });
+    expect(stateStore.states[2]).toBe(false);
   });
 
   it('handles wheel zoom math correctly', () => {

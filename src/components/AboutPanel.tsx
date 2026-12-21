@@ -46,6 +46,7 @@ export const AboutPanel: React.FC<{ settingsReady: boolean }> = ({ settingsReady
   const setAutoCheckUpdates = useAppStore((state) => state.setAutoCheckUpdates);
   const autoCheckLabel = t('settings.about.autoCheckUpdates');
   const autoCheckStarted = useRef(false);
+  const requestSequence = useRef(0);
   const [version, setVersion] = useState('');
   const [status, setStatus] = useState<'idle' | 'checking' | 'latest' | 'available' | 'error'>('idle');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
@@ -54,7 +55,9 @@ export const AboutPanel: React.FC<{ settingsReady: boolean }> = ({ settingsReady
   const [devNotice, setDevNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    void getVersion().then(setVersion).catch(() => {});
+    let disposed = false;
+    void getVersion().then(v => { if (!disposed) setVersion(v); }).catch(() => {});
+    return () => { disposed = true; requestSequence.current++; };
   }, []);
 
   const handleVersionClick = () => {
@@ -77,11 +80,13 @@ export const AboutPanel: React.FC<{ settingsReady: boolean }> = ({ settingsReady
   };
 
   const handleCheckUpdate = useCallback(async (silent = false) => {
+    const request = ++requestSequence.current;
     autoCheckStarted.current = true;
     setStatus('checking');
     setErrorMessage(null);
     try {
       const res = await invoke<UpdateCheckResult>('check_update');
+      if (request !== requestSequence.current) return;
       setUpdateInfo(res);
       if (res.has_update) {
         setStatus('available');
@@ -89,6 +94,7 @@ export const AboutPanel: React.FC<{ settingsReady: boolean }> = ({ settingsReady
         setStatus('latest');
       }
     } catch (err) {
+      if (request !== requestSequence.current) return;
       if (!silent) {
         setStatus('error');
         setErrorMessage(String(err));

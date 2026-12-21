@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useWindowAnimation, dismissShell, cancelDismiss, getAnimationStage } from './useWindowAnimation';
 import { useAppStore } from '../store/useAppStore';
 import * as audioModule from '../utils/audio';
+import { invoke } from '@tauri-apps/api/core';
 
 const mockHide = vi.fn();
 type ShownCallback = (event: { payload: { no_activate: boolean; generation?: number } }) => void;
@@ -204,6 +205,14 @@ describe('useWindowAnimation & dismissShell', () => {
 
     const hidden = await dismissShell();
     expect(hidden).toBe(false);
+    expect(getAnimationStage()).toBe('entered');
+  });
+
+  it('does not bypass native generation checks when the hide IPC fails', async () => {
+    useAppStore.setState({ smoothTransitions: false });
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('queue unavailable'));
+    expect(await dismissShell()).toBe(false);
+    expect(mockHide).not.toHaveBeenCalled();
     expect(getAnimationStage()).toBe('entered');
   });
 

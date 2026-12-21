@@ -77,11 +77,30 @@ describe('Audio playback & pronunciation tests', () => {
     vi.stubGlobal('Audio', audio);
     const error = vi.fn();
     playPronunciation('Preview.', null, vi.fn(), { onKokoroError: error });
+    expect(isAudioPlaying()).toBe(true);
     stopPronunciation();
     finish(new ArrayBuffer(44));
     await pending;
     expect(audio).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
+    expect(isAudioPlaying()).toBe(false);
+  });
+
+  it('obsolete system speech events cannot finish or clear a newer utterance', () => {
+    const speak = vi.fn();
+    vi.stubGlobal('SpeechSynthesisUtterance', MockSpeechSynthesisUtterance);
+    vi.stubGlobal('window', { speechSynthesis: { speak, cancel: vi.fn(), getVoices: () => [], speaking: true } });
+    const firstEnd = vi.fn(), secondEnd = vi.fn();
+    playPronunciation('first', null, firstEnd);
+    const first = speak.mock.calls[0][0] as MockSpeechSynthesisUtterance;
+    playPronunciation('second', null, secondEnd);
+    first.onend?.(); first.onerror?.();
+    expect(firstEnd).not.toHaveBeenCalled();
+    expect(isAudioPlaying()).toBe(true);
+    const second = speak.mock.calls[1][0] as MockSpeechSynthesisUtterance;
+    second.onend?.(); second.onerror?.();
+    expect(secondEnd).toHaveBeenCalledOnce();
+    expect(isAudioPlaying()).toBe(false);
   });
 
   it('preserves bytes from JSON IPC and reports media decoder errors once', async () => {

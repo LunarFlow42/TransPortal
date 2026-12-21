@@ -29,6 +29,7 @@ let exitResolve: ((hidden: boolean) => void) | null = null;
 let enterTimer: ReturnType<typeof setTimeout> | null = null;
 /** Generation of the last `shell-shown` event; lets Rust reject stale hides. */
 let shownGeneration: number | null = null;
+let dismissRequest = 0;
 
 function setStage(next: WindowAnimationStage) {
   currentStage = next;
@@ -58,17 +59,16 @@ async function hideWindow(): Promise<boolean> {
   try {
     return await invoke<boolean>('hide_shell', { generation: shownGeneration });
   } catch {
-    try {
-      await getCurrentWindow().hide();
-    } catch {}
-    return true;
+    // A direct hide bypasses the generation check and Tao/native synchronization.
+    return false;
   }
 }
 
 /** Settle the stage after a hide attempt, unless a newer show already took over. */
-async function finishHide(): Promise<boolean> {
+async function finishHide(request: number): Promise<boolean> {
   const hidden = await hideWindow();
-  if (currentStage === 'exiting' || currentStage === 'idle') {
+  if (request === dismissRequest && (currentStage === 'exiting' || currentStage === 'idle')) {
+    if (!hidden) void getCurrentWindow().setIgnoreCursorEvents(false).catch(() => {});
     setStage(hidden ? 'idle' : 'entered');
   }
   return hidden;
@@ -95,6 +95,7 @@ export async function dismissShell(options: DismissOptions = {}): Promise<boolea
   stopPronunciation();
 
   cancelExitTimer();
+  const request = ++dismissRequest;
   if (enterTimer !== null) {
     clearTimeout(enterTimer);
     enterTimer = null;
@@ -104,7 +105,7 @@ export async function dismissShell(options: DismissOptions = {}): Promise<boolea
 
   if (!smooth) {
     setStage('idle');
-    return finishHide();
+    return finishHide(request);
   }
 
   setStage('exiting');
@@ -118,7 +119,7 @@ export async function dismissShell(options: DismissOptions = {}): Promise<boolea
     exitTimer = setTimeout(() => {
       exitTimer = null;
       exitResolve = null;
-      void finishHide().then(resolve);
+      void finishHide(request).then(resolve);
     }, 100);
   });
 }
@@ -128,7 +129,8 @@ export async function dismissShell(options: DismissOptions = {}): Promise<boolea
  * grabbed the window to move or resize it.
  */
 export function cancelDismiss(): void {
-  if (exitTimer === null) return;
+  dismissRequest++;
+  if (exitTimer === null && currentStage !== 'exiting') return;
   cancelExitTimer();
   const win = getCurrentWindow();
   if (typeof win.setIgnoreCursorEvents === 'function') {
@@ -157,6 +159,7 @@ export function useWindowAnimation(): {
 
   useEffect(() => {
     const unlistenPromise = listen<ShellShownEvent>(SHELL_SHOWN_EVENT, (event) => {
+      dismissRequest++;
       const win = getCurrentWindow();
       if (typeof win.setIgnoreCursorEvents === 'function') {
         void win.setIgnoreCursorEvents(false).catch(() => {});

@@ -156,4 +156,15 @@ describe('automatic update checking', () => {
     expect(JSON.stringify(render())).toContain('network unavailable');
     expect(invoke).toHaveBeenCalledOnce();
   });
+
+  it('ignores an old silent check failure after a newer manual check succeeds', async () => {
+    let rejectOld!: (reason: unknown) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise((_resolve, reject) => { rejectOld = reject; }));
+    const first = render();
+    first.find(e => e.props.children === 'settings.about.checkButton')!.props.onClick!();
+    await tick();
+    rejectOld(new Error('old offline failure'));
+    await tick();
+    expect(JSON.stringify(render())).toContain('settings.about.upToDateMessage');
+  });
 });

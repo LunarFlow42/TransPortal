@@ -889,10 +889,8 @@ export const SettingsView: React.FC = () => {
                           if (value === 'custom') {
                             const fallbackCustom = 'https://duckduckgo.com/?q=%s';
                             setSearchEngine(fallbackCustom);
-                            void saveSettings({ searchEngine: fallbackCustom });
                           } else {
                             setSearchEngine(value);
-                            void saveSettings({ searchEngine: value });
                           }
                         }}
                         options={searchEngineOptions}
@@ -906,7 +904,6 @@ export const SettingsView: React.FC = () => {
                           value={searchEngine}
                           onChange={(e) => {
                             setSearchEngine(e.target.value);
-                            void saveSettings({ searchEngine: e.target.value });
                           }}
                           placeholder="https://duckduckgo.com/?q=%s"
                         />

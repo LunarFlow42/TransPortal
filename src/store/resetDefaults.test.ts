@@ -60,4 +60,20 @@ describe('useAppStore resetToDefaults', () => {
     expect(mockInvoke).toHaveBeenCalledWith('set_shortcut', { action: 'selection', accelerator: 'Alt+Q' });
     expect(mockInvoke).toHaveBeenCalledWith('set_double_copy_enabled', { enabled: true });
   });
+
+  it('preserves and persists confirmed values when native resets fail', async () => {
+    const { data } = mockSettingsFile();
+    const { useAppStore } = await import('./useAppStore');
+    useAppStore.setState({ hotkey: 'Ctrl+Alt+F', ocrEngine: 'onnx', ocrLanguage: 'ja' });
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command === 'set_shortcut' && args.action === 'selection') throw new Error('key occupied');
+      if (command === 'set_ocr_config') throw new Error('OCR active');
+    });
+    await useAppStore.getState().resetToDefaults();
+    expect(useAppStore.getState()).toMatchObject({ hotkey: 'Ctrl+Alt+F', ocrEngine: 'onnx', ocrLanguage: 'ja' });
+    expect(Object.fromEntries(data)).toMatchObject({ hotkey: 'Ctrl+Alt+F', ocrEngine: 'onnx', ocrLanguage: 'ja' });
+    expect(useAppStore.getState().settingsError).toContain('key occupied');
+    expect(useAppStore.getState().settingsError).toContain('OCR active');
+    expect(mockInvoke).toHaveBeenCalledWith('set_ocr_config', { config: { engine: 'onnx', language: null } });
+  });
 });

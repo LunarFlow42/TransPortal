@@ -29,6 +29,14 @@ export const OpenaiModelSelect: React.FC<OpenaiModelSelectProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const requestSequence = useRef(0);
+  useEffect(() => {
+    requestSequence.current++;
+    setFetching(false);
+    setError(null);
+    setSuccessMsg(null);
+    return () => { requestSequence.current++; };
+  }, [config.api_key, config.base_url]);
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -53,6 +61,7 @@ export const OpenaiModelSelect: React.FC<OpenaiModelSelectProps> = ({
 
   const handleFetchModels = async () => {
     if (fetching || disabled) return;
+    const request = ++requestSequence.current;
     setFetching(true);
     setError(null);
     setSuccessMsg(null);
@@ -68,7 +77,7 @@ export const OpenaiModelSelect: React.FC<OpenaiModelSelectProps> = ({
           promptTemplate: config.prompt_template,
         },
       });
-
+      if (request !== requestSequence.current) return;
       setOpenaiModels(models);
       setSuccessMsg(t('settings.translation.fetchedModelsCount', { count: models.length }));
       if (models.length > 0) {
@@ -78,9 +87,9 @@ export const OpenaiModelSelect: React.FC<OpenaiModelSelectProps> = ({
         }
       }
     } catch (err) {
-      setError(String(err));
+      if (request === requestSequence.current) setError(String(err));
     } finally {
-      setFetching(false);
+      if (request === requestSequence.current) setFetching(false);
     }
   };
 

@@ -27,7 +27,8 @@ export interface ImageZoomPanReturn {
 export function useImageZoomPan(options: ImageZoomPanOptions = {}): ImageZoomPanReturn {
   const { minScale = 0.5, maxScale = 5.0, initialScale = 1.0 } = options;
 
-  const [scale, setScaleState] = useState(initialScale);
+  const resetScale = Math.min(maxScale, Math.max(minScale, 1.0));
+  const [scale, setScaleState] = useState(() => Math.min(maxScale, Math.max(minScale, initialScale)));
   const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
 
@@ -43,11 +44,11 @@ export function useImageZoomPan(options: ImageZoomPanOptions = {}): ImageZoomPan
   const zoomPercent = `${Math.round(scale * 100)}%`;
 
   const resetZoom = useCallback(() => {
-    setScaleState(1.0);
+    setScaleState(resetScale);
     setOffset({ x: 0, y: 0 });
     setIsDragging(false);
     dragStartRef.current = null;
-  }, []);
+  }, [resetScale]);
 
   const setScale = useCallback(
     (newScale: number) => {

@@ -86,12 +86,14 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
   } = useImageZoomPan();
 
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  const translationRequest = useRef(0);
   const copyOriginalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTranslationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       stopPronunciation();
+      translationRequest.current++;
       if (copyOriginalTimerRef.current) clearTimeout(copyOriginalTimerRef.current);
       if (copyTranslationTimerRef.current) clearTimeout(copyTranslationTimerRef.current);
     };
@@ -101,6 +103,7 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
   const toggleOcrPictureOriginal = useAppStore((state) => state.toggleOcrPictureOriginal);
   const pictureTranslation = useAppStore((state) => state.ocrPictureTranslation);
   const pictureBusy = useAppStore((state) => state.ocrPictureBusy);
+  const pictureError = useAppStore((state) => state.ocrPictureError);
 
   const pinned = useAppStore((state) => state.pinned);
   const togglePinned = useAppStore((state) => state.togglePinned);
@@ -110,7 +113,9 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
 
   const translateText = useCallback(async (textToTranslate: string, target: string) => {
     if (!textToTranslate.trim()) return;
+    const request = ++translationRequest.current;
     setTranslating(true);
+    setTranslation('');
     setTranslationError(null);
     try {
       const result = await invoke<TranslateResult>('translate_text', {
@@ -118,11 +123,11 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
         provider,
         openaiConfig: provider === 'openai' ? openaiConfig : null,
       });
-      setTranslation(result.translated_text);
+      if (request === translationRequest.current) setTranslation(result.translated_text);
     } catch (err) {
-      setTranslationError(String(err));
+      if (request === translationRequest.current) setTranslationError(String(err));
     } finally {
-      setTranslating(false);
+      if (request === translationRequest.current) setTranslating(false);
     }
   }, [provider, openaiConfig]);
 
@@ -130,13 +135,14 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
     if (event.text) {
       void translateText(event.text, targetLang);
     }
+    return () => { translationRequest.current++; };
   }, [event.id, event.text, targetLang, translateText]);
 
   useEffect(() => {
-    if (!ocrPictureOriginal && !pictureTranslation && !pictureBusy && event.picture) {
+    if (!ocrPictureOriginal && !pictureTranslation && !pictureBusy && !pictureError && event.picture) {
       void useAppStore.getState().translateOcrPicture();
     }
-  }, [ocrPictureOriginal, pictureTranslation, pictureBusy, event.picture]);
+  }, [ocrPictureOriginal, pictureTranslation, pictureBusy, pictureError, event.picture]);
 
   useEffect(() => {
     if (!event.picture) return;
@@ -159,7 +165,6 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
   const handleTargetLangChange = (lang: string) => {
     setTargetLang(lang);
     useAppStore.setState({ ocrTarget: lang });
-    void translateText(event.text, lang);
   };
 
   const close = () => {
@@ -403,6 +408,10 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <PictureExportActions picture={event.picture} translation={pictureTranslation} busy={pictureBusy} />
           </div>
+          {pictureError && <div className="text-xs text-[var(--muted)]">
+            <p role="status">{pictureError}</p>
+            <Button type="button" size="sm" disabled={pictureBusy} onClick={() => void useAppStore.getState().translateOcrPicture()}>重试译图</Button>
+          </div>}
 
           {/* 切换至原位覆写翻译 */}
           <Button

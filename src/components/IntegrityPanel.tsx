@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -10,30 +10,35 @@ export const IntegrityPanel: React.FC<{ bare?: boolean }> = ({ bare = false }) =
   const [report, setReport] = useState<IntegrityReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const sequence = useRef(0);
 
   useEffect(() => {
     let disposed = false;
+    const request = ++sequence.current;
     void invoke<IntegrityReport>('integrity_status')
       .then((report) => {
-        if (!disposed) setReport(report);
+        if (!disposed && request === sequence.current) setReport(report);
       })
       .catch((error) => {
-        if (!disposed) setError(String(error));
+        if (!disposed && request === sequence.current) setError(String(error));
       });
     return () => {
       disposed = true;
+      sequence.current++;
     };
   }, []);
 
   const recheck = async () => {
+    const request = ++sequence.current;
     setChecking(true);
     setError(null);
     try {
-      setReport(await invoke<IntegrityReport>('verify_integrity'));
+      const report = await invoke<IntegrityReport>('verify_integrity');
+      if (request === sequence.current) setReport(report);
     } catch (error) {
-      setError(String(error));
+      if (request === sequence.current) setError(String(error));
     } finally {
-      setChecking(false);
+      if (request === sequence.current) setChecking(false);
     }
   };
 

@@ -8,10 +8,14 @@ export function useTtsStatus() {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [mutating, setMutating] = useState(false);
   const [progress, setProgress] = useState<TtsInstallProgress | null>(null);
   const sequence = useRef(0);
+  const mounted = useRef(false);
+  const operation = useRef(false);
 
   const refresh = useCallback(async () => {
+    if (!mounted.current) return;
     const request = ++sequence.current;
     setLoading(true);
     try {
@@ -28,7 +32,9 @@ export function useTtsStatus() {
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void refresh();
+    return () => { mounted.current = false; sequence.current++; };
   }, [refresh]);
 
   useEffect(() => {
@@ -41,39 +47,51 @@ export function useTtsStatus() {
   }, [refresh]);
 
   const install = useCallback(async () => {
+    if (!mounted.current || operation.current) return;
+    operation.current = true;
+    setMutating(true);
+    let finished = false;
+    const current = () => mounted.current && !finished;
     setActionError(null);
     setProgress({ stage: 'preparing', file: '', downloaded: 0, total: 0 });
     const channel = new Channel<TtsInstallProgress>();
     channel.onmessage = (p) => {
-      setProgress(p);
+      if (current()) setProgress(p);
     };
 
     try {
       await invoke('install_onnx_tts', { onProgress: channel });
       await refresh();
     } catch (err) {
-      setActionError(String(err));
+      if (current()) setActionError(String(err));
     } finally {
-      setProgress(null);
+      finished = true;
+      operation.current = false;
+      if (mounted.current) { setProgress(null); setMutating(false); }
     }
   }, [refresh]);
 
   const deleteTts = useCallback(async () => {
+    if (!mounted.current || operation.current) return;
+    operation.current = true;
+    setMutating(true);
     setActionError(null);
     setLoading(true);
     try {
       await invoke('delete_onnx_tts');
       await refresh();
     } catch (err) {
-      setActionError(String(err));
-      setLoading(false);
+      if (mounted.current) setActionError(String(err));
+    } finally {
+      operation.current = false;
+      if (mounted.current) { setLoading(false); setMutating(false); }
     }
   }, [refresh]);
 
   return {
     status,
     error: actionError ?? statusError,
-    loading,
+    loading: loading || mutating,
     progress,
     refresh,
     install,

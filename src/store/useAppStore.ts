@@ -33,6 +33,7 @@ import type {
 let nodeIdCounter = 0;
 let lookupSession = 0;
 let pictureRequest = 0;
+let backRequest = 0;
 const nextNodeId = () => (nodeIdCounter += 1);
 
 /** Token per frame guarding against stale streams for the *same* frame. */
@@ -41,6 +42,12 @@ const streamTokens = new Map<number, number>();
 /** Cap on concurrent LLM example generations so deep stacks can't stampede. */
 let examplesInFlight = 0;
 const MAX_EXAMPLE_REQUESTS = 3;
+let nativeSettingsQueue: Promise<unknown> = Promise.resolve();
+function mutateNative<T>(work: () => Promise<T>): Promise<T> {
+  const result = nativeSettingsQueue.then(work, work);
+  nativeSettingsQueue = result.catch(() => {});
+  return result;
+}
 
 // Store JSON and inter-window events are runtime data, despite their TS types.
 // Invalid alpha must never reach App's theme effect (which calls toFixed).
@@ -240,7 +247,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setOpenaiConfig: (config) =>
     set((state) => ({ openaiConfig: { ...state.openaiConfig, ...config } })),
   setOpenaiModels: (openaiModels) => set({ openaiModels }),
-  setShortcut: async (action, accelerator) => {
+  setShortcut: (action, accelerator) => mutateNative(async () => {
     try {
       await invoke('set_shortcut', { action, accelerator });
       const patch: Partial<AppState> = { settingsError: null };
@@ -260,33 +267,33 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ settingsError: String(error) });
       return false;
     }
-  },
+  }),
   setHotkey: async (hotkey) => {
     return get().setShortcut('selection', hotkey);
   },
-  setDoubleCopyEnabled: async (doubleCopyEnabled) => {
+  setDoubleCopyEnabled: (doubleCopyEnabled) => mutateNative(async () => {
     try {
       await invoke('set_double_copy_enabled', { enabled: doubleCopyEnabled });
       set({ doubleCopyEnabled, settingsError: null });
       return true;
     } catch (error) { set({ settingsError: String(error) }); return false; }
-  },
-  setClipboardMonitorEnabled: async (enabled) => {
+  }),
+  setClipboardMonitorEnabled: (enabled) => mutateNative(async () => {
     try {
       await invoke('set_clipboard_monitor_enabled', { enabled });
       set({ clipboardMonitorEnabled: enabled, settingsError: null });
     } catch (error) {
       set({ settingsError: String(error) });
     }
-  },
-  setInkTranslateKey: async (key) => {
+  }),
+  setInkTranslateKey: (key) => mutateNative(async () => {
     try {
       await invoke('set_ink_translate_key', { key });
       set({ inkTranslateKey: key, settingsError: null });
     } catch (error) {
       set({ settingsError: String(error) });
     }
-  },
+  }),
   setFontSize: (fontSize) => set({ fontSize }),
   setShowCrosshairs: (showCrosshairs) => set({ showCrosshairs }),
   setAiPromptTemplate: (aiPromptTemplate) => {
@@ -297,6 +304,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { lookupStack, provider, openaiConfig } = get();
     const node = lookupStack[lookupStack.length - 1];
     if (!node || !node.translation) return;
+    const request = ++backRequest;
+    const session = lookupSession;
+    let settled = false;
+    const current = () => !settled && request === backRequest && session === lookupSession
+      && get().lookupStack[get().lookupStack.length - 1]?.id === node.id
+      && get().lookupStack[get().lookupStack.length - 1]?.translation === node.translation;
 
     set({ backTranslation: { text: '', loading: true, error: null } });
 
@@ -306,7 +319,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     let accumulated = '';
     const channel = new Channel<StreamChunk>();
     channel.onmessage = (chunk) => {
+      if (!current()) return;
       if (chunk.error) {
+        settled = true;
         set({ backTranslation: { text: accumulated, loading: false, error: chunk.error } });
         return;
       }
@@ -315,6 +330,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ backTranslation: { text: accumulated, loading: true, error: null } });
       }
       if (chunk.is_done) {
+        settled = true;
         set({ backTranslation: { text: accumulated, loading: false, error: null } });
       }
     };
@@ -327,7 +343,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         onChunk: channel,
       });
     } catch (err: unknown) {
-      set({ backTranslation: { text: accumulated, loading: false, error: String(err) } });
+      if (current()) {
+        settled = true;
+        set({ backTranslation: { text: accumulated, loading: false, error: String(err) } });
+      }
     }
   },
   navigateHistory: (direction) => {
@@ -361,7 +380,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setTargetLanguage: (targetLanguage) => set({ targetLanguage, ocrTarget: targetLanguage }),
   setOcrLanguage: (language) => get().setOcrConfig(get().ocrEngine, language),
   setOcrEngine: (engine) => get().setOcrConfig(engine, 'auto'),
-  setOcrConfig: async (ocrEngine, ocrLanguage) => {
+  setOcrConfig: (ocrEngine, ocrLanguage) => mutateNative(async () => {
     try {
       const applied = await invoke<OcrConfig>('set_ocr_config', {
         config: { engine: ocrEngine, language: ocrLanguage === 'auto' ? null : ocrLanguage },
@@ -372,7 +391,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ settingsError: String(error) });
       return false;
     }
-  },
+  }),
   benchmarkOcr: async () => {
     set({ lastOcrBenchmark: null });
     try {
@@ -389,12 +408,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     overlayOpacity: overlayAlpha(value, state.overlayOpacity),
   })),
   setSmoothTransitions: (smoothTransitions) => set({ smoothTransitions }),
-  togglePinned: () =>
-    set((state) => {
-      const nextPinned = !state.pinned;
-      invoke('set_window_pinned', { pinned: nextPinned }).catch(() => {});
-      return { pinned: nextPinned };
-    }),
+  togglePinned: () => {
+    void mutateNative(async () => {
+      const pinned = !get().pinned;
+      await invoke('set_window_pinned', { pinned });
+      set({ pinned });
+    }).catch(error => set({ settingsError: String(error) }));
+  },
 
   hydrate: (settings) =>
     set((state) => ({
@@ -430,17 +450,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       ttsSpeed: settings.ttsSpeed ?? state.ttsSpeed,
     })),
 
-  resetToDefaults: async () => {
+  resetToDefaults: () => mutateNative(async () => {
+    const before = get();
     const defaults = {
       provider: 'bing_free' as ProviderType,
       hotkey: 'Alt+Q',
       ocrCardHotkey: 'Alt+Shift+X',
       ocrPictureHotkey: 'Alt+S',
       ocrTextHotkey: 'Alt+Shift+C',
-  ocrSearchHotkey: 'Alt+Shift+C',
-  searchEngine: 'auto',
-  replaceSelectionHotkey: 'Alt+Z',
-  silentOcrHotkey: 'Alt+Shift+S',
+      ocrSearchHotkey: 'Alt+Shift+C',
+      searchEngine: 'auto',
+      replaceSelectionHotkey: 'Alt+Z',
+      silentOcrHotkey: 'Alt+Shift+S',
       inputTranslateHotkey: 'Alt+Space',
       inkTranslateKey: 'None',
       doubleCopyEnabled: true,
@@ -450,7 +471,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ttsEngine: 'kokoro_onnx' as TtsEngine,
       ttsVoice: 'af_heart',
       ttsSpeed: 1.0,
-      ocrEngine: 'windows' as OcrEngineId,
+      ocrEngine: before.ocrEngine,
       ocrLanguage: 'auto',
       theme: 'system' as ThemeMode,
       overlayOpacity: 0.72,
@@ -464,23 +485,38 @@ export const useAppStore = create<AppState>((set, get) => ({
       settingsError: null,
     };
 
-    await Promise.allSettled([
-      invoke('set_shortcut', { action: 'selection', accelerator: defaults.hotkey }),
-      invoke('set_shortcut', { action: 'ocr_card', accelerator: defaults.ocrCardHotkey }),
-      invoke('set_shortcut', { action: 'ocr_picture', accelerator: defaults.ocrPictureHotkey }),
-      invoke('set_shortcut', { action: 'ocr_search', accelerator: defaults.ocrSearchHotkey }),
-      invoke('set_shortcut', { action: 'replace_selection', accelerator: defaults.replaceSelectionHotkey }),
-      invoke('set_shortcut', { action: 'silent_ocr', accelerator: defaults.silentOcrHotkey }),
-      invoke('set_shortcut', { action: 'input_translate', accelerator: defaults.inputTranslateHotkey }),
-      invoke('set_double_copy_enabled', { enabled: defaults.doubleCopyEnabled }),
-      invoke('set_clipboard_monitor_enabled', { enabled: defaults.clipboardMonitorEnabled }),
-      invoke('set_ink_translate_key', { key: defaults.inkTranslateKey }),
-      invoke('set_ocr_config', { config: { engine: defaults.ocrEngine, language: null } }),
-    ]);
-
-    await saveSettings(defaults);
-    set(defaults);
-  },
+    const operations: Array<{ keys: Array<keyof typeof defaults>; call: () => Promise<unknown> }> = [
+      ...([
+        ['selection', 'hotkey'], ['ocr_card', 'ocrCardHotkey'], ['ocr_picture', 'ocrPictureHotkey'],
+        ['ocr_search', 'ocrSearchHotkey'], ['replace_selection', 'replaceSelectionHotkey'],
+        ['silent_ocr', 'silentOcrHotkey'], ['input_translate', 'inputTranslateHotkey'],
+      ] as const).map(([action, key]) => ({
+        keys: action === 'ocr_search' ? [key, 'ocrTextHotkey'] as Array<keyof typeof defaults> : [key],
+        call: () => invoke('set_shortcut', { action, accelerator: defaults[key] }),
+      })),
+      { keys: ['doubleCopyEnabled'], call: () => invoke('set_double_copy_enabled', { enabled: defaults.doubleCopyEnabled }) },
+      { keys: ['clipboardMonitorEnabled'], call: () => invoke('set_clipboard_monitor_enabled', { enabled: defaults.clipboardMonitorEnabled }) },
+      { keys: ['inkTranslateKey'], call: () => invoke('set_ink_translate_key', { key: defaults.inkTranslateKey }) },
+      { keys: ['ocrEngine', 'ocrLanguage'], call: async () => {
+        const applied = await invoke<OcrConfig>('set_ocr_config', { config: { engine: defaults.ocrEngine, language: null } });
+        if (applied) Object.assign(defaults, { ocrEngine: applied.engine, ocrLanguage: applied.language ?? 'auto' });
+      } },
+    ];
+    const results = await Promise.allSettled(operations.map(op => op.call()));
+    const errors: string[] = [];
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') {
+        for (const key of operations[index].keys) Object.assign(defaults, { [key]: before[key] });
+        errors.push(String(result.reason));
+      }
+    });
+    set({ ...defaults, settingsError: errors.length ? errors.join('\n') : null });
+    try { await saveSettings(defaults); }
+    catch (error) {
+      set({ settingsError: [...errors, String(error)].join('\n') });
+      throw error;
+    }
+  }),
 
   applyCapture: (outcome) => {
     const text = outcome.text.trim();
@@ -705,6 +741,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         lookupStack: stack,
         errorMessage: null,
+        backTranslation: null,
       };
     });
 
@@ -728,19 +765,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  popLookup: () =>
-    set((state) =>
-      state.lookupStack.length > 1
-        ? { lookupStack: state.lookupStack.slice(0, -1) }
-        : {},
-    ),
+  popLookup: () => {
+    if (get().lookupStack.length <= 1) return;
+    backRequest++;
+    set(state => ({ lookupStack: state.lookupStack.slice(0, -1), backTranslation: null }));
+  },
 
-  popTo: (index) =>
-    set((state) =>
-      index >= 0 && index < state.lookupStack.length - 1
-        ? { lookupStack: state.lookupStack.slice(0, index + 1) }
-        : {},
-    ),
+  popTo: (index) => {
+    if (index < 0 || index >= get().lookupStack.length - 1) return;
+    backRequest++;
+    set(state => ({ lookupStack: state.lookupStack.slice(0, index + 1), backTranslation: null }));
+  },
 
   clearLookup: () => {
     lookupSession += 1;
@@ -757,6 +792,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ocrPictureError: null,
       ocrPictureOriginal: isOriginal,
       errorMessage: null,
+      backTranslation: null,
     });
   },
 
@@ -778,9 +814,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   startStreamTranslation: async (text, nodeId) => {
     const { provider, openaiConfig } = get();
+    if (get().lookupStack[get().lookupStack.length - 1]?.id === nodeId) {
+      backRequest++;
+      set({ backTranslation: null });
+    }
     const token = (streamTokens.get(nodeId) ?? 0) + 1;
     streamTokens.set(nodeId, token);
-    const isCurrent = () => streamTokens.get(nodeId) === token
+    let settled = false;
+    const isCurrent = () => !settled && streamTokens.get(nodeId) === token
       && get().lookupStack.some((node) => node.id === nodeId);
 
     let accumulated = '';
@@ -791,6 +832,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!isCurrent()) return; // superseded by a newer stream for this frame
 
       if (chunk.error) {
+        settled = true;
         get().patchNode(nodeId, { status: 'error', translation: accumulated });
         set({ errorMessage: chunk.error });
         return;
@@ -802,6 +844,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       if (chunk.is_done) {
+        settled = true;
         get().patchNode(nodeId, {
           status: accumulated.trim() ? 'ready' : 'notfound',
           translation: accumulated,
@@ -819,6 +862,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
     } catch (err: unknown) {
       if (isCurrent()) {
+        settled = true;
         get().patchNode(nodeId, { status: 'error', translation: accumulated });
         set({ errorMessage: String(err) });
       }
