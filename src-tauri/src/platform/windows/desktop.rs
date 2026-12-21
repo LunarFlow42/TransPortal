@@ -126,14 +126,7 @@ impl WindowsDesktop {
     }
 
     fn save_debug_frame(image: &image::RgbaImage) -> Option<String> {
-        let mut temp = std::env::temp_dir();
-        temp.push("transportal_last_capture.png");
-        let path_str = temp.to_string_lossy().into_owned();
-        let img_clone = image.clone();
-        std::thread::spawn(move || {
-            let _ = img_clone.save(&temp);
-        });
-        Some(path_str)
+        crate::platform::desktop::save_capture_debug_frame(image)
     }
 
     fn probe_foreground_window(target_region: &ScreenRect) -> Option<(HWND, WindowProbeInfo)> {

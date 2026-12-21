@@ -2,6 +2,7 @@
 //! in `crate::platform` and implement the contracts defined here.
 
 pub mod assets;
+mod capture_host;
 pub mod monitor;
 pub mod onnx;
 pub mod picture;

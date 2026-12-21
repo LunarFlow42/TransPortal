@@ -1,17 +1,20 @@
 //! Explicit, cancellable monitoring of one physical desktop region.
 
+use super::capture_host::{
+    CaptureControl, CaptureFeature, CaptureHost, CaptureTask, CaptureTicket, post_capture_ui,
+    post_capture_ui_with_failure, tauri_host,
+};
 use super::picture::{
     Cancellation, OcrPicture, PictureTranslation, TranslationCache, translate_blocks,
 };
 use super::region::{RegionPurpose, RegionService};
-use super::{OcrImage, OcrService};
 use crate::core::translation::OpenAiConfig;
 use crate::platform::desktop::{DesktopCapture, ScreenRect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
 
 pub const MONITOR_EVENT: &str = "transportal://auto-ocr";
 
@@ -53,11 +56,28 @@ pub struct MonitorUpdate {
 
 #[derive(Default)]
 struct MonitorState {
+    generation: u64,
     update: MonitorUpdate,
     options: Option<MonitorOptions>,
     cancel: Cancellation,
 }
 
+impl MonitorState {
+    fn accepts_work(&self, id: u64, generation: u64, cancel: &Cancellation) -> bool {
+        self.update.id == id
+            && self.generation == generation
+            && self.update.active
+            && !self.update.selecting
+            && !self.update.paused
+            && !cancel.is_cancelled()
+    }
+    fn accepts_selection(&self, id: u64, cancel: &Cancellation) -> bool {
+        self.update.id == id
+            && self.update.active
+            && self.update.selecting
+            && !cancel.is_cancelled()
+    }
+}
 pub struct MonitorService {
     desktop: Arc<dyn DesktopCapture>,
     state: Mutex<MonitorState>,
@@ -73,31 +93,148 @@ impl Default for MonitorService {
 }
 
 impl MonitorService {
+    #[cfg(test)]
+    pub(super) fn capture_locks_available(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+    #[cfg(test)]
+    pub(super) fn with_desktop(desktop: Arc<dyn DesktopCapture>) -> Self {
+        Self {
+            desktop,
+            state: Mutex::new(MonitorState::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture_snapshot(&self) -> (u64, bool, bool) {
+        let state = self.state.lock().unwrap();
+        (
+            state.update.id,
+            state.update.active,
+            state.cancel.is_cancelled(),
+        )
+    }
     pub fn latest(&self) -> MonitorUpdate {
         self.state.lock().unwrap().update.clone()
     }
 
-    fn restore_windows(&self, app: &AppHandle) {
-        let _ = app.state::<RegionService>().exclude_windows(app, false);
+    fn selection_failed_on(&self, host: Arc<dyn CaptureHost>, id: u64, error: String) {
+        // Logical failure must settle even if the UI dispatcher is unavailable.
+        let (ticket, update, generation) = {
+            let control = host.region().control.lock().unwrap();
+            let Some(ticket) = control
+                .current
+                .filter(|ticket| ticket.feature == CaptureFeature::Monitor && ticket.id == id)
+            else {
+                return;
+            };
+            let mut state = self.state.lock().unwrap();
+            if state.update.id != id || !state.update.active || !state.update.selecting {
+                return;
+            }
+            state.options = None;
+            state.update.active = false;
+            state.update.selecting = false;
+            state.update.stage = "error".into();
+            state.update.error = Some(error);
+            state.update.revision += 1;
+            (ticket, state.update.clone(), state.generation)
+        };
+        RegionService::release_owner_on(host.clone(), CaptureFeature::Monitor, id);
+        Self::emit_update_on(host.clone(), generation, update.clone());
+        Self::show_update_on(host, id, update.revision, None, Some(ticket));
     }
 
-    fn update(
-        &self,
-        app: &AppHandle,
+    fn show_update_on(
+        host: Arc<dyn CaptureHost>,
         id: u64,
+        revision: u64,
+        cancel: Option<Cancellation>,
+        ticket: Option<CaptureTicket>,
+    ) {
+        let _ = post_capture_ui(
+            host,
+            Box::new(move |host| {
+                let control = host.region().control.lock().unwrap();
+                if !ticket.is_some_and(|ticket| {
+                    ticket.feature == CaptureFeature::Monitor
+                        && ticket.id == id
+                        && control.accepts(ticket)
+                }) {
+                    return;
+                }
+                let service = host.monitor();
+                let state = service.state.lock().unwrap();
+                let owns = state.update.id == id
+                    && match cancel {
+                        Some(cancel) => {
+                            state.update.active && !state.update.selecting && !cancel.is_cancelled()
+                        }
+                        None => state.update.revision == revision && !state.update.active,
+                    };
+                drop(state);
+                drop(control);
+                if owns {
+                    host.region()
+                        .restore_owner_shell_on(host.as_ref(), RegionPurpose::Monitor, id);
+                }
+            }),
+        );
+    }
+
+    fn emit_update_on(host: Arc<dyn CaptureHost>, generation: u64, update: MonitorUpdate) {
+        let _ = post_capture_ui(
+            host,
+            Box::new(move |host| {
+                let state = host.monitor().state.lock().unwrap();
+                let accepts = state.generation == generation
+                    && state.update.id == update.id
+                    && state.update.revision == update.revision;
+                drop(state);
+                if accepts {
+                    host.emit_monitor(&update);
+                }
+            }),
+        );
+    }
+
+    fn work_current(&self, id: u64, generation: u64, cancel: &Cancellation) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .accepts_work(id, generation, cancel)
+    }
+
+    fn update_on(
+        &self,
+        host: Arc<dyn CaptureHost>,
+        id: u64,
+        generation: u64,
         cancel: &Cancellation,
         change: impl FnOnce(&mut MonitorUpdate),
-    ) {
-        let mut state = self.state.lock().unwrap();
-        if state.update.id != id || cancel.is_cancelled() {
-            return;
-        }
-        change(&mut state.update);
-        state.update.revision += 1;
-        let _ = app.emit_to("shell", MONITOR_EVENT, &state.update);
+    ) -> bool {
+        let update = {
+            let mut state = self.state.lock().unwrap();
+            if !state.accepts_work(id, generation, cancel) {
+                return false;
+            }
+            change(&mut state.update);
+            state.update.revision += 1;
+            state.update.clone()
+        };
+        Self::emit_update_on(host, generation, update);
+        self.work_current(id, generation, cancel)
     }
 
     pub async fn begin(&self, app: &AppHandle, options: MonitorOptions) -> Result<u64, String> {
+        self.begin_on(tauri_host(app), options).await
+    }
+
+    pub(super) async fn begin_on(
+        &self,
+        host: Arc<dyn CaptureHost>,
+        options: MonitorOptions,
+    ) -> Result<u64, String> {
         if !self.desktop.supports_monitoring() {
             return Err(
                 "当前桌面尚未实现 ScreenCast/PipeWire 持续捕获；请使用授权的一次性截图 OCR。"
@@ -110,13 +247,17 @@ impl MonitorService {
         {
             return Err("请选择有效的刷新间隔和目标语言。".into());
         }
-        self.stop(app, true);
-        app.state::<OcrService>().cancel(app);
-        let (id, cancel) = {
+        #[cfg(test)]
+        host.checkpoint("ValidatedMonitor");
+        let (id, cancel, stopped, cancelled, update, generation) = {
+            let mut control = host.region().control.lock().unwrap();
+            let stopped = self.stop_state(&mut control, true);
+            let cancelled = host.ocr().cancel_state(&mut control);
             let mut state = self.state.lock().unwrap();
             let id = state.update.id + 1;
             let revision = state.update.revision + 1;
             state.cancel = Cancellation::default();
+            state.generation += 1;
             state.options = Some(options.clone());
             state.update = MonitorUpdate {
                 id,
@@ -128,71 +269,89 @@ impl MonitorService {
                 target_lang: options.target_lang.clone(),
                 ..Default::default()
             };
-            let _ = app.emit_to("shell", MONITOR_EVENT, &state.update);
-            (id, state.cancel.clone())
-        };
-        let capture_app = app.clone();
-        let token = cancel.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            capture_app.state::<RegionService>().freeze(
-                &capture_app,
-                RegionPurpose::Monitor,
+            control.begin(CaptureFeature::Monitor, id);
+            (
                 id,
-                token,
+                state.cancel.clone(),
+                stopped,
+                cancelled,
+                state.update.clone(),
+                state.generation,
             )
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result);
+        };
+        #[cfg(test)]
+        host.checkpoint("BeginMonitor");
+        Self::emit_update_on(host.clone(), generation, update);
+        stopped(host.clone());
+        cancelled(host.clone());
+        let token = cancel.clone();
+        let (complete, wait) = tokio::sync::oneshot::channel();
+        host.spawn_capture(Box::new(move |host| {
+            let result = host
+                .region()
+                .freeze_on(host.clone(), RegionPurpose::Monitor, id, token);
+            let _ = complete.send(result);
+        }));
+        let result = wait
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
         let selection = match result {
             Ok(selection) => selection,
             Err(error) => {
-                if !cancel.is_cancelled() {
-                    self.restore_windows(app);
-                }
-                self.update(app, id, &cancel, |state| {
-                    state.active = false;
-                    state.selecting = false;
-                    state.stage = "error".into();
-                    state.error = Some(error.clone());
-                });
-                if !cancel.is_cancelled() {
-                    crate::core::shortcut::show_shell(app);
-                }
+                self.selection_failed_on(host.clone(), id, error.clone());
                 return Err(error);
             }
         };
-        if cancel.is_cancelled() || self.state.lock().unwrap().update.id != id {
-            app.state::<RegionService>()
-                .dismiss(app, |_, pending| pending == selection);
+        if !self.state.lock().unwrap().accepts_selection(id, &cancel) {
+            host.region()
+                .dismiss_owner_on(host.clone(), |purpose, owner| {
+                    purpose == RegionPurpose::Monitor && owner == id
+                });
             return Err("已取消区域选择。".into());
         }
-        let window_app = app.clone();
-        app.run_on_main_thread(move || {
-            let service = window_app.state::<MonitorService>();
-            let region = window_app.state::<RegionService>();
-            if let Err(error) = region.present(&window_app, selection) {
-                region.dismiss(&window_app, |_, pending| pending == selection);
-                if !cancel.is_cancelled() {
-                    service.restore_windows(&window_app);
+        #[cfg(test)]
+        host.checkpoint("QueueMonitor");
+        let queued = post_capture_ui_with_failure(
+            host.clone(),
+            Box::new(move |host| {
+                let service = host.monitor();
+                let region = host.region();
+                if let Err(error) = region.present_on(host.clone(), selection) {
+                    region.dismiss_owner_on(host.clone(), |purpose, owner| {
+                        purpose == RegionPurpose::Monitor && owner == id
+                    });
+                    service.selection_failed_on(host.clone(), id, error);
                 }
-                service.update(&window_app, id, &cancel, |state| {
-                    state.active = false;
-                    state.selecting = false;
-                    state.stage = "error".into();
-                    state.error = Some(error);
+            }),
+            Box::new(move |host, error| {
+                host.region()
+                    .dismiss_owner_on(host.clone(), |purpose, owner| {
+                        purpose == RegionPurpose::Monitor && owner == id
+                    });
+                host.monitor().selection_failed_on(host.clone(), id, error);
+            }),
+        );
+        if let Err(error) = queued {
+            host.region()
+                .dismiss_owner_on(host.clone(), |purpose, owner| {
+                    purpose == RegionPurpose::Monitor && owner == id
                 });
-                crate::core::shortcut::show_shell(&window_app);
-            }
-        })
-        .map_err(|e| e.to_string())?;
+            self.selection_failed_on(host.clone(), id, error.clone());
+            return Err(error);
+        }
         Ok(id)
     }
 
     /// The shared selector confirmed a rectangle for monitor `id`.
-    pub fn confirm(&self, app: &AppHandle, id: u64, region: ScreenRect) -> Result<(), String> {
+    pub(super) fn confirm_on(
+        &self,
+        host: Arc<dyn CaptureHost>,
+        id: u64,
+        region: ScreenRect,
+    ) -> Result<(), String> {
         region.validate()?;
-        let (cancel, options) = {
+        let (cancel, options, update, generation) = {
             let mut state = self.state.lock().unwrap();
             if state.update.id != id || !state.update.selecting || state.cancel.is_cancelled() {
                 return Err("区域选择已过期。".into());
@@ -202,34 +361,69 @@ impl MonitorService {
             state.update.region = Some(region);
             state.update.stage = "watching".into();
             state.update.revision += 1;
-            let _ = app.emit_to("shell", MONITOR_EVENT, &state.update);
-            (state.cancel.clone(), options)
+            state.generation += 1;
+            (
+                state.cancel.clone(),
+                options,
+                state.update.clone(),
+                state.generation,
+            )
         };
-        RegionService::hide_window(app);
-        crate::core::shortcut::show_shell(app);
-        Self::spawn(app, id, region, options, cancel);
+        let revision = update.revision;
+        Self::emit_update_on(host.clone(), generation, update);
+        let ticket = host.region().control.lock().unwrap().current;
+        Self::show_update_on(host.clone(), id, revision, Some(cancel.clone()), ticket);
+        if self.work_current(id, generation, &cancel) {
+            Self::spawn_on(host, id, generation, region, options, cancel);
+        }
         Ok(())
     }
 
-    fn spawn(
-        app: &AppHandle,
+    fn spawn_on(
+        host: Arc<dyn CaptureHost>,
         id: u64,
+        generation: u64,
         region: ScreenRect,
         options: MonitorOptions,
         cancel: Cancellation,
     ) {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            app.state::<MonitorService>()
-                .run(&app, id, region, options, cancel)
+        let work = host.clone();
+        host.spawn_monitor(Box::pin(async move {
+            work.monitor()
+                .run_on(work.clone(), id, generation, region, options, cancel)
                 .await;
-        });
+        }));
     }
 
     pub fn stop(&self, app: &AppHandle, discard: bool) {
+        self.stop_on(tauri_host(app), discard);
+    }
+
+    pub(super) fn stop_on(&self, host: Arc<dyn CaptureHost>, discard: bool) {
+        let effect = {
+            let mut control = host.region().control.lock().unwrap();
+            self.stop_state(&mut control, discard)
+        };
+        effect(host);
+    }
+
+    pub(super) fn stop_owner_on(&self, host: Arc<dyn CaptureHost>, id: u64) {
+        let effect = {
+            let mut control = host.region().control.lock().unwrap();
+            if self.state.lock().unwrap().update.id != id {
+                return;
+            }
+            self.stop_state(&mut control, true)
+        };
+        effect(host);
+    }
+
+    pub(super) fn stop_state(&self, control: &mut CaptureControl, discard: bool) -> CaptureTask {
         let mut state = self.state.lock().unwrap();
         let selecting = state.update.selecting;
+        let id = state.update.id;
         state.cancel.cancel();
+        state.generation += 1;
         state.options = None;
         state.update.active = false;
         state.update.paused = false;
@@ -240,17 +434,29 @@ impl MonitorService {
             state.update.frame = None;
         }
         state.update.revision += 1;
-        let _ = app.emit_to("shell", MONITOR_EVENT, &state.update);
+        let update = state.update.clone();
+        let generation = state.generation;
+        let revision = state.update.revision;
+        let ticket = control.invalidate(CaptureFeature::Monitor, id);
         drop(state);
-        app.state::<RegionService>()
-            .dismiss(app, |purpose, _| purpose == RegionPurpose::Monitor);
-        self.restore_windows(app);
-        if selecting {
-            crate::core::shortcut::show_shell(app);
-        }
+        Box::new(move |host| {
+            Self::emit_update_on(host.clone(), generation, update);
+            host.region()
+                .dismiss_owner_on(host.clone(), |purpose, owner| {
+                    purpose == RegionPurpose::Monitor && owner == id
+                });
+            RegionService::release_owner_on(host.clone(), CaptureFeature::Monitor, id);
+            if selecting {
+                Self::show_update_on(host, id, revision, None, ticket);
+            }
+        })
     }
 
     pub fn pause(&self, app: &AppHandle, paused: bool) -> Result<(), String> {
+        self.pause_on(tauri_host(app), paused)
+    }
+
+    pub(super) fn pause_on(&self, host: Arc<dyn CaptureHost>, paused: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if !state.update.active || state.update.selecting {
             return Err("没有正在运行的区域翻译。".into());
@@ -258,48 +464,58 @@ impl MonitorService {
         if state.update.paused == paused {
             return Ok(());
         }
-        state.cancel.cancel();
-        state.cancel = Cancellation::default();
-        state.update.paused = paused;
-        state.update.stage = if paused { "paused" } else { "watching" }.into();
-        state.update.error = None;
-        state.update.revision += 1;
-        let _ = app.emit_to("shell", MONITOR_EVENT, &state.update);
         let restart = if paused {
             None
         } else {
             Some((
-                state.update.id,
                 state.update.region.ok_or("区域丢失。")?,
                 state.options.clone().ok_or("配置丢失。")?,
-                state.cancel.clone(),
             ))
         };
+        state.cancel.cancel();
+        state.generation += 1;
+        if !paused {
+            state.cancel = Cancellation::default();
+        }
+        state.update.paused = paused;
+        state.update.stage = if paused { "paused" } else { "watching" }.into();
+        state.update.error = None;
+        state.update.revision += 1;
+        let update = state.update.clone();
+        let (id, generation, cancel) = (state.update.id, state.generation, state.cancel.clone());
         drop(state);
-        if let Some((id, region, options, cancel)) = restart {
-            Self::spawn(app, id, region, options, cancel);
+        Self::emit_update_on(host.clone(), generation, update);
+        if let Some((region, options)) = restart
+            && self.work_current(id, generation, &cancel)
+        {
+            Self::spawn_on(host, id, generation, region, options, cancel);
         }
         Ok(())
     }
 
-    async fn run(
+    async fn run_on(
         &self,
-        app: &AppHandle,
+        host: Arc<dyn CaptureHost>,
         id: u64,
+        generation: u64,
         region: ScreenRect,
         options: MonitorOptions,
         cancel: Cancellation,
     ) {
-        let provider = crate::core::translation::create(&options.provider, options.openai_config);
+        if !self.work_current(id, generation, &cancel) {
+            return;
+        }
+        let provider = host.monitor_provider(&options);
         let mut cache = TranslationCache::new();
         let mut previous = None;
         // Give the region selector's hide a chance to reach the compositor.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        while !cancel.is_cancelled() {
+        host.monitor_delay(Duration::from_millis(120)).await;
+        while self.work_current(id, generation, &cancel) {
             let result = self
                 .tick(
-                    app,
+                    host.clone(),
                     id,
+                    generation,
                     region,
                     &options.target_lang,
                     provider.clone(),
@@ -310,7 +526,7 @@ impl MonitorService {
                 .await;
             let failed = result.is_err();
             if let Err(error) = result {
-                self.update(app, id, &cancel, |state| {
+                self.update_on(host.clone(), id, generation, &cancel, |state| {
                     state.stage = "error".into();
                     state.error = Some(error);
                 });
@@ -322,7 +538,7 @@ impl MonitorService {
             };
             tokio::select! { biased;
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                _ = host.monitor_delay(Duration::from_millis(delay)) => {}
             }
         }
     }
@@ -330,8 +546,9 @@ impl MonitorService {
     #[allow(clippy::too_many_arguments)]
     async fn tick(
         &self,
-        app: &AppHandle,
+        host: Arc<dyn CaptureHost>,
         id: u64,
+        generation: u64,
         region: ScreenRect,
         target: &str,
         provider: Arc<dyn crate::core::translation::Translator>,
@@ -339,47 +556,40 @@ impl MonitorService {
         cache: &mut TranslationCache,
         previous: &mut Option<[u8; 32]>,
     ) -> Result<(), String> {
-        let desktop = self.desktop.clone();
-        let image = tauri::async_runtime::spawn_blocking(move || desktop.capture(region))
-            .await
-            .map_err(|e| e.to_string())??;
-        if cancel.is_cancelled() {
+        if !self.work_current(id, generation, cancel) {
+            return Ok(());
+        }
+        let image = host.monitor_capture(region).await?;
+        if !self.work_current(id, generation, cancel) {
             return Ok(());
         }
         let fingerprint: [u8; 32] = Sha256::digest(image.as_raw()).into();
-        {
+        let checked = {
             let mut state = self.state.lock().unwrap();
-            if state.update.id != id || cancel.is_cancelled() {
+            if !state.accepts_work(id, generation, cancel) {
                 return Ok(());
             }
             state.update.checks += 1;
-        }
+            state.update.revision += 1;
+            state.update.clone()
+        };
         if previous.as_ref() == Some(&fingerprint) {
+            #[cfg(test)]
+            host.checkpoint("MonitorUnchanged");
+            Self::emit_update_on(host, generation, checked);
             return Ok(());
         }
-        self.update(app, id, cancel, |state| {
+        if !self.update_on(host.clone(), id, generation, cancel, |state| {
             state.stage = "recognizing".into();
             state.error = None;
-        });
-        let recognize_app = app.clone();
-        let token = cancel.clone();
-        let (picture, engine, elapsed_ms) = tauri::async_runtime::spawn_blocking(move || {
-            let input = OcrImage {
-                width: image.width(),
-                height: image.height(),
-                rgba: image.as_raw(),
-            };
-            let (result, engine, elapsed) = recognize_app
-                .state::<OcrService>()
-                .recognize_frame(input, &token)?;
-            Ok::<_, String>((OcrPicture::new(input, result.blocks)?, engine, elapsed))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        if cancel.is_cancelled() {
+        }) {
             return Ok(());
         }
-        self.update(app, id, cancel, |state| {
+        let (picture, engine, elapsed_ms) = host.monitor_recognize(image, cancel.clone()).await?;
+        if !self.work_current(id, generation, cancel) {
+            return Ok(());
+        }
+        if !self.update_on(host.clone(), id, generation, cancel, |state| {
             state.stage = "translating".into();
             state.frame = Some(MonitorFrame {
                 number: state.frame.as_ref().map_or(1, |frame| frame.number + 1),
@@ -388,7 +598,9 @@ impl MonitorService {
                 engine,
                 elapsed_ms,
             });
-        });
+        }) {
+            return Ok(());
+        }
         let translation =
             translate_blocks(&picture.blocks, provider, target, cache, cancel).await?;
         let success = translation.succeeded();
@@ -396,18 +608,43 @@ impl MonitorService {
             .blocks
             .iter()
             .find_map(|block| block.error.clone());
-        self.update(app, id, cancel, |state| {
+        if !self.update_on(host.clone(), id, generation, cancel, |state| {
             state.stage = if success { "watching" } else { "error" }.into();
             state.error = error.clone();
             if let Some(frame) = &mut state.frame {
                 frame.translation = Some(translation);
             }
-        });
+        }) {
+            return Ok(());
+        }
         if success {
             *previous = Some(fingerprint);
             Ok(())
         } else {
             Err(error.unwrap_or_else(|| "翻译失败，将自动重试。".into()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_window_failure_must_still_own_the_selecting_monitor() {
+        let mut state = MonitorState::default();
+        state.update.id = 1;
+        state.update.active = true;
+        state.update.selecting = true;
+        let old = state.cancel.clone();
+        assert!(state.accepts_selection(1, &old));
+        state.cancel.cancel();
+        assert!(!state.accepts_selection(1, &old));
+        state.cancel = Cancellation::default();
+        state.update.id = 2;
+        assert!(!state.accepts_selection(1, &old));
+        assert!(state.accepts_selection(2, &state.cancel));
+        state.update.selecting = false;
+        assert!(!state.accepts_selection(2, &state.cancel));
     }
 }

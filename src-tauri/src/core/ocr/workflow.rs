@@ -1,4 +1,8 @@
 use super::assets::{OnnxAssets, OnnxInstallStatus};
+use super::capture_host::{
+    CaptureControl, CaptureFeature, CaptureHost, CaptureTask, CaptureTicket, post_capture_ui,
+    post_capture_ui_with_failure, tauri_host,
+};
 use super::onnx::OnnxOcrEngine;
 use super::picture::{Cancellation, OcrPicture};
 use super::region::{ConfirmedRegion, RegionService};
@@ -7,8 +11,7 @@ use super::{OCR_EVENT, OcrEngine, OcrEngineInfo, OcrEvent, OcrImage, OcrMode, Oc
 use crate::platform::clipboard::ClipboardOps;
 use crate::platform::clipboard::ClipboardOrigin;
 use crate::platform::gestures::{GestureEvent, GestureObserver, GestureSource};
-use crate::platform::window::WindowOps;
-use crate::platform::{PlatformClipboard, PlatformGestures, PlatformWindow, capabilities};
+use crate::platform::{PlatformClipboard, PlatformGestures, capabilities};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -89,8 +92,25 @@ impl SessionState {
         self.latest = Some(event);
         true
     }
-}
 
+    fn update_with_foreground(&mut self, event: OcrEvent) -> Option<Option<usize>> {
+        let terminal = matches!(
+            event.stage,
+            OcrStage::Ready | OcrStage::Error | OcrStage::Cancelled
+        );
+        let restore = terminal
+            && (event.stage == OcrStage::Error
+                || matches!(event.mode, OcrMode::Silent | OcrMode::Search));
+        if !self.update(event) {
+            return None;
+        }
+        Some(if restore {
+            self.foreground.take()
+        } else {
+            None
+        })
+    }
+}
 /// One explicit screenshot at a time. No image/history listener runs while idle.
 pub struct OcrService {
     registry: OcrRegistry,
@@ -110,6 +130,31 @@ pub struct OcrService {
 }
 
 impl OcrService {
+    #[cfg(test)]
+    pub(super) fn capture_locks_available(&self) -> bool {
+        self.sessions.try_lock().is_ok()
+            && self.capture_cancel.try_lock().is_ok()
+            && self.translation.try_lock().is_ok()
+    }
+    #[cfg(test)]
+    pub(super) fn capture_snapshot(&self) -> (u64, u64, bool, u64) {
+        let sessions = self.sessions.lock().unwrap();
+        (
+            sessions.next_id,
+            sessions.active.as_ref().map_or(0, |event| event.id),
+            self.capture_cancel.lock().unwrap().is_cancelled(),
+            sessions
+                .latest
+                .as_ref()
+                .map_or(0, |event| match event.stage {
+                    OcrStage::Capturing => 1,
+                    OcrStage::Recognizing => 2,
+                    OcrStage::Ready => 3,
+                    OcrStage::Cancelled => 4,
+                    OcrStage::Error => 5,
+                }),
+        )
+    }
     /// `native` is the OS recognizer, if the platform has one; it becomes the
     /// default engine ahead of ONNX.
     pub fn new(assets: Arc<OnnxAssets>, native: Option<Arc<dyn OcrEngine>>) -> Self {
@@ -194,10 +239,11 @@ impl OcrService {
     }
 
     pub fn configure(&self, config: OcrConfig) -> Result<OcrConfig, String> {
-        if self.sessions.lock().unwrap().active.is_some() {
+        let _inference = self.inference.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
+        if sessions.active.is_some() {
             return Err("请先完成或取消当前 OCR，再切换引擎或识别语言。".into());
         }
-        let _inference = self.inference.lock().unwrap();
         self.registry.configure(config)
     }
 
@@ -299,14 +345,22 @@ impl OcrService {
     }
 
     pub fn show_start_error(&self, app: &AppHandle, mode: OcrMode, error: String) {
-        let Ok((engine, _)) = self.registry.snapshot() else {
-            return;
+        let host = tauri_host(app);
+        let event = {
+            let mut control = host.region().control.lock().unwrap();
+            if host.monitor().latest().active {
+                return;
+            }
+            let Ok((engine, _)) = self.registry.snapshot() else {
+                return;
+            };
+            let Ok(event) = self.sessions.lock().unwrap().begin(mode, engine.id()) else {
+                return;
+            };
+            control.begin(CaptureFeature::Ocr, event.id);
+            event
         };
-        let event = self.sessions.lock().unwrap().begin(mode, engine.id());
-        // A busy shortcut press should leave the existing session intact.
-        if let Ok(event) = event {
-            self.finish_error(app, event, error);
-        }
+        self.finish_error_on(host, event, error);
     }
 
     pub fn install_observer(&self, app: &AppHandle) {
@@ -399,44 +453,67 @@ impl OcrService {
         mode: OcrMode,
         revision: Option<u32>,
     ) -> Result<u64, String> {
-        app.state::<super::monitor::MonitorService>()
-            .stop(app, true);
-        if !self.supported() {
+        self.start_on(tauri_host(app), mode, revision)
+    }
+
+    pub(super) fn start_on(
+        &self,
+        host: Arc<dyn CaptureHost>,
+        mode: OcrMode,
+        revision: Option<u32>,
+    ) -> Result<u64, String> {
+        if !host.screen_capture_supported() {
             return Err("当前桌面没有可用的原生截图能力；可打开本地图片进行 OCR。".into());
         }
         if revision.is_some() && self.observer.lock().unwrap().is_none() {
             return Err("截图快捷键监听不可用，请重启 TransPortal 后重试。".into());
         }
-        let (engine, config) = self.registry.snapshot()?;
-        let event = self.sessions.lock().unwrap().begin(mode, engine.id())?;
-        self.translation.lock().unwrap().cancel();
-        let cancel = Cancellation::default();
-        *self.capture_cancel.lock().unwrap() = cancel.clone();
+        #[cfg(test)]
+        host.checkpoint("ValidatedOcr");
+        let (engine, config, event, cancel, stopped) = {
+            let mut control = host.region().control.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            let (engine, config) = self.registry.snapshot()?;
+            if sessions.active.is_some() {
+                return Err("已有截图正在处理，请完成或按 Esc 取消后重试。".into());
+            }
+            let stopped = host.monitor().stop_state(&mut control, true);
+            let event = sessions.begin(mode, engine.id())?;
+            self.translation.lock().unwrap().cancel();
+            let cancel = Cancellation::default();
+            *self.capture_cancel.lock().unwrap() = cancel.clone();
+            control.begin(CaptureFeature::Ocr, event.id);
+            (engine, config, event, cancel, stopped)
+        };
+        stopped(host.clone());
         let id = event.id;
-        let _ = app.emit_to("shell", OCR_EVENT, &event);
-        let app = app.clone();
+        host.emit_ocr(&event);
         match revision {
             Some(baseline) => {
                 eprintln!("[ocr] session={id} mode={mode:?} waiting for a new system screenshot");
                 let language = config.language;
-                tauri::async_runtime::spawn_blocking(move || {
-                    let service = app.state::<OcrService>();
+                host.spawn_capture(Box::new(move |host| {
+                    let service = host.ocr();
+                    let Ok(app) = host.native_app() else {
+                        return;
+                    };
                     if let Err(error) =
-                        service.run_capture(&app, event.clone(), baseline, engine, language)
+                        service.run_capture(app, event.clone(), baseline, engine, language)
                     {
-                        service.finish_error(&app, event, error);
+                        service.finish_error(app, event, error);
                     }
-                });
+                }));
             }
             None => {
                 eprintln!("[ocr] session={id} mode={mode:?} selecting a screen region");
-                tauri::async_runtime::spawn_blocking(move || {
-                    let service = app.state::<OcrService>();
-                    if let Err(error) = service.select_region(&app, &event, cancel) {
-                        let _ = app.state::<RegionService>().exclude_windows(&app, false);
-                        service.finish_error(&app, event, error);
+                host.spawn_capture(Box::new(move |host| {
+                    let service = host.ocr();
+                    if let Err(error) = service.select_region_on(host.clone(), &event, cancel) {
+                        let owner = event.id;
+                        RegionService::release_owner_on(host.clone(), CaptureFeature::Ocr, owner);
+                        service.finish_error_on(host.clone(), event, error);
                     }
-                });
+                }));
             }
         }
         Ok(id)
@@ -444,14 +521,21 @@ impl OcrService {
 
     /// Freeze the desktop and open the selector over it. The session stays in
     /// `Capturing` until the selector confirms or cancels.
-    fn select_region(
+    fn select_region_on(
         &self,
-        app: &AppHandle,
+        host: Arc<dyn CaptureHost>,
         event: &OcrEvent,
         cancel: Cancellation,
     ) -> Result<(), String> {
-        crate::core::shell::hide_now(app);
-        let desktop = crate::platform::desktop();
+        if cancel.is_cancelled() || !self.is_current(event.id) {
+            return Ok(());
+        }
+        let desktop = host.desktop();
+        if !desktop.supports_monitoring()
+            && !self.prepare_external_capture(host.clone(), event.id, cancel.clone())?
+        {
+            return Ok(());
+        }
         if let Some(image) = desktop.select_image(&|| cancel.is_cancelled()) {
             let image = match image {
                 Err(_) if cancel.is_cancelled() || !self.is_current(event.id) => return Ok(()),
@@ -463,6 +547,7 @@ impl OcrService {
             let (engine, config) = self.registry.snapshot()?;
             let mut progress = event.clone();
             progress.stage = OcrStage::Recognizing;
+            let app = host.native_app()?;
             self.publish(app, progress, true);
             return self.recognize_image(
                 app,
@@ -477,8 +562,8 @@ impl OcrService {
                 config.language,
             );
         }
-        let region = app.state::<RegionService>();
-        let selection = region.freeze(app, event.mode.into(), event.id, cancel)?;
+        let region = host.region();
+        let selection = region.freeze_on(host.clone(), event.mode.into(), event.id, cancel)?;
         if let Some(foreground) = region.get_saved_foreground(selection) {
             let mut sessions = self.sessions.lock().unwrap();
             if sessions.is_current(event.id) {
@@ -486,34 +571,67 @@ impl OcrService {
             }
         }
         if !self.is_current(event.id) {
-            region.dismiss(app, |_, id| id == selection);
-            let _ = region.exclude_windows(app, false);
+            region.dismiss_owner_on(host.clone(), |purpose, owner| {
+                purpose.is_snip() && owner == event.id
+            });
             return Ok(());
         }
         let owner = event.id;
-        let window_app = app.clone();
-        app.run_on_main_thread(move || {
-            let region = window_app.state::<RegionService>();
-            if let Err(error) = region.present(&window_app, selection) {
-                region.dismiss(&window_app, |_, id| id == selection);
-                let _ = region.exclude_windows(&window_app, false);
-                let service = window_app.state::<OcrService>();
-                let active = service.sessions.lock().unwrap().active.clone();
-                if let Some(event) = active.filter(|event| event.id == owner) {
-                    service.finish_error(&window_app, event, error);
+        #[cfg(test)]
+        host.checkpoint("QueueOcr");
+        let _ = post_capture_ui_with_failure(
+            host.clone(),
+            Box::new(move |host| {
+                let region = host.region();
+                if let Err(error) = region.present_on(host.clone(), selection)
+                    && region
+                        .dismiss_owner_on(host.clone(), |purpose, id| {
+                            purpose.is_snip() && id == owner
+                        })
+                        .is_some()
+                {
+                    RegionService::release_owner_on(host.clone(), CaptureFeature::Ocr, owner);
+                    let service = host.ocr();
+                    let active = service.sessions.lock().unwrap().active.clone();
+                    if let Some(event) = active.filter(|event| event.id == owner) {
+                        service.finish_error_on(host.clone(), event, error);
+                    }
                 }
-            }
-        })
-        .map_err(|e| e.to_string())
+            }),
+            Box::new(move |host, error| {
+                host.ocr()
+                    .selection_dispatch_failed_on(host.clone(), owner, error)
+            }),
+        );
+        // The per-task failure handler owns presentation failure, including an
+        // immediate dispatch error. Propagating it to the capture worker would
+        // fail a session whose selector has already been confirmed/consumed.
+        Ok(())
+    }
+
+    fn selection_dispatch_failed_on(&self, host: Arc<dyn CaptureHost>, owner: u64, error: String) {
+        let selecting = host
+            .region()
+            .dismiss_owner_on(host.clone(), |purpose, id| purpose.is_snip() && id == owner)
+            .is_some();
+        RegionService::release_owner_on(host.clone(), CaptureFeature::Ocr, owner);
+        // A confirmed rectangle has moved to its recognition worker. A late
+        // presentation/dispatch failure no longer owns that session's outcome.
+        if !selecting {
+            return;
+        }
+        let active = self.sessions.lock().unwrap().active.clone();
+        if let Some(event) = active.filter(|event| event.id == owner) {
+            self.finish_error_on(host, event, error);
+        }
     }
 
     /// The selector confirmed a rectangle for session `confirmed.owner`.
-    pub fn finish_capture(&self, app: &AppHandle, confirmed: ConfirmedRegion) {
+    pub(super) fn finish_capture_on(&self, host: Arc<dyn CaptureHost>, confirmed: ConfirmedRegion) {
         debug_assert!(confirmed.purpose.is_snip());
-        let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let service = app.state::<OcrService>();
-            let _ = app.state::<RegionService>().exclude_windows(&app, false);
+        host.spawn_capture(Box::new(move |host| {
+            let service = host.ocr();
+            RegionService::release_owner_on(host.clone(), CaptureFeature::Ocr, confirmed.owner);
             if let Some(hwnd) = confirmed.foreground {
                 let mut sessions = service.sessions.lock().unwrap();
                 if sessions.is_current(confirmed.owner) {
@@ -525,15 +643,15 @@ impl OcrService {
                 return;
             };
             event.stage = OcrStage::Recognizing;
-            service.publish(&app, event.clone(), true);
+            service.publish_on(host.clone(), event.clone(), true);
             let result = (|| {
                 let (engine, config) = service.registry.snapshot()?;
                 let image = confirmed.crop()?;
                 // Sampled after the selection so a copy made while selecting
                 // still counts as newer than the screenshot.
                 let revision = service.clipboard.revision();
-                service.recognize_image(
-                    &app,
+                service.recognize_image_on(
+                    host.clone(),
                     event.clone(),
                     OcrImage {
                         width: image.width(),
@@ -546,9 +664,9 @@ impl OcrService {
                 )
             })();
             if let Err(error) = result {
-                service.finish_error(&app, event, error);
+                service.finish_error_on(host.clone(), event, error);
             }
-        });
+        }));
     }
 
     /// Local image input also makes the ONNX engine usable on platforms whose
@@ -559,13 +677,20 @@ impl OcrService {
         mode: OcrMode,
         path: PathBuf,
     ) -> Result<u64, String> {
-        app.state::<super::monitor::MonitorService>()
-            .stop(app, true);
-        if self.sessions.lock().unwrap().active.is_some() {
-            self.cancel(app);
-        }
-        let (engine, config) = self.registry.snapshot()?;
-        let mut event = self.sessions.lock().unwrap().begin(mode, engine.id())?;
+        let host = tauri_host(app);
+        let (engine, config, mut event, stopped, cancelled) = {
+            let mut control = host.region().control.lock().unwrap();
+            let (engine, config) = self.registry.snapshot()?;
+            let stopped = host.monitor().stop_state(&mut control, true);
+            let cancelled = self.cancel_state(&mut control);
+            let mut sessions = self.sessions.lock().unwrap();
+            let event = sessions.begin(mode, engine.id())?;
+            control.begin(CaptureFeature::Ocr, event.id);
+            *self.capture_cancel.lock().unwrap() = Cancellation::default();
+            (engine, config, event, stopped, cancelled)
+        };
+        stopped(host.clone());
+        cancelled(host);
         self.translation.lock().unwrap().cancel();
         event.image_path = Some(path.to_string_lossy().into_owned());
         self.sessions.lock().unwrap().update(event.clone());
@@ -613,17 +738,72 @@ impl OcrService {
     }
 
     pub fn cancel(&self, app: &AppHandle) {
-        self.translation.lock().unwrap().cancel();
-        self.capture_cancel.lock().unwrap().cancel();
-        let region = app.state::<RegionService>();
-        if region
-            .dismiss(app, |purpose, _| purpose.is_snip())
-            .is_some()
-        {
-            let _ = region.exclude_windows(app, false);
+        self.cancel_on(tauri_host(app));
+    }
+
+    pub(super) fn cancel_owner_on(&self, host: Arc<dyn CaptureHost>, id: u64) {
+        let effect = {
+            let mut control = host.region().control.lock().unwrap();
+            if self
+                .sessions
+                .lock()
+                .unwrap()
+                .latest
+                .as_ref()
+                .is_none_or(|event| event.id != id)
+            {
+                return;
+            }
+            self.cancel_state(&mut control)
+        };
+        effect(host);
+    }
+
+    fn prepare_external_capture(
+        &self,
+        host: Arc<dyn CaptureHost>,
+        id: u64,
+        cancel: Cancellation,
+    ) -> Result<bool, String> {
+        if host.region().ui.running_here() {
+            return Err("不能在同步窗口回调中等待截图；请使用后台捕获任务。".into());
         }
-        let (event, was_active, foreground) = {
+        let (reply, wait) = std::sync::mpsc::sync_channel(1);
+        let receipt = post_capture_ui(
+            host,
+            Box::new(move |host| {
+                let control = host.region().control.lock().unwrap();
+                let owns = !cancel.is_cancelled()
+                    && host.ocr().is_current(id)
+                    && control.current.is_some_and(|ticket| {
+                        ticket.feature == CaptureFeature::Ocr && ticket.id == id
+                    });
+                drop(control);
+                if owns {
+                    host.hide_shell();
+                }
+                let _ = reply.send(owns && !cancel.is_cancelled());
+            }),
+        )?;
+        // A blocking worker can wait; a native callback inside the drain was
+        // rejected before queueing, so it never waits for its own continuation.
+        receipt.wait()?;
+        wait.recv().map_err(|error| error.to_string())
+    }
+
+    pub(super) fn cancel_on(&self, host: Arc<dyn CaptureHost>) {
+        let effect = {
+            let mut control = host.region().control.lock().unwrap();
+            self.cancel_state(&mut control)
+        };
+        effect(host);
+    }
+
+    pub(super) fn cancel_state(&self, control: &mut CaptureControl) -> CaptureTask {
+        let cancelled = {
             let mut sessions = self.sessions.lock().unwrap();
+            self.translation.lock().unwrap().cancel();
+            self.capture_cancel.lock().unwrap().cancel();
             let was_active = sessions.active.is_some();
             let foreground = sessions.foreground.take();
             let Some(mut event) = sessions.active.clone().or_else(|| {
@@ -632,92 +812,142 @@ impl OcrService {
                     .clone()
                     .filter(|event| event.stage == OcrStage::Ready)
             }) else {
-                if let Some(hwnd) = foreground {
-                    PlatformWindow::restore_foreground_window(hwnd);
-                }
-                return;
+                return Box::new(move |host| {
+                    if let Some(hwnd) = foreground {
+                        host.restore_foreground(hwnd);
+                    }
+                });
             };
             event.stage = OcrStage::Cancelled;
             event.picture = None;
             event.text.clear();
             sessions.active = None;
             sessions.latest = Some(event.clone());
-            (event, was_active, foreground)
+            let ticket = control.invalidate(CaptureFeature::Ocr, event.id);
+            (event, was_active, foreground, ticket)
         };
-        let _ = app.emit_to("shell", OCR_EVENT, &event);
-        if was_active {
-            Self::update_window(app, &event);
-        }
-        if let Some(hwnd) = foreground {
-            PlatformWindow::restore_foreground_window(hwnd);
-        }
+        Box::new(move |host| {
+            let (event, was_active, foreground, ticket) = cancelled;
+            let owner = event.id;
+            host.region()
+                .dismiss_owner_on(host.clone(), |purpose, id| purpose.is_snip() && id == owner);
+            RegionService::release_owner_on(host.clone(), CaptureFeature::Ocr, owner);
+            host.emit_ocr(&event);
+            if was_active {
+                Self::update_window_on(host.clone(), &event, ticket);
+            }
+            if let Some(hwnd) = foreground {
+                host.restore_foreground(hwnd);
+            }
+        })
     }
 
     fn is_current(&self, id: u64) -> bool {
         self.sessions.lock().unwrap().is_current(id)
     }
 
-    fn publish(&self, app: &AppHandle, event: OcrEvent, show: bool) {
-        let foreground = if (event.mode == OcrMode::Silent || event.mode == OcrMode::Search)
-            && matches!(
-                event.stage,
-                OcrStage::Ready | OcrStage::Error | OcrStage::Cancelled
-            ) {
-            self.sessions.lock().unwrap().foreground.take()
-        } else {
-            None
+    fn publish(&self, app: &AppHandle, event: OcrEvent, show: bool) -> bool {
+        self.publish_on(tauri_host(app), event, show)
+    }
+
+    fn publish_on(&self, host: Arc<dyn CaptureHost>, event: OcrEvent, show: bool) -> bool {
+        let Some(foreground) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .update_with_foreground(event.clone())
+        else {
+            return false;
         };
         if let Some(hwnd) = foreground {
-            PlatformWindow::restore_foreground_window(hwnd);
+            host.restore_foreground(hwnd);
         }
-        if !self.sessions.lock().unwrap().update(event.clone()) {
-            return;
-        }
-        let _ = app.emit_to("shell", OCR_EVENT, &event);
+        host.emit_ocr(&event);
         if show && event.mode != OcrMode::Silent && event.mode != OcrMode::Search {
-            Self::update_window(app, &event);
+            let ticket = host.region().control.lock().unwrap().current;
+            Self::update_window_on(host, &event, ticket);
         }
+        true
     }
 
     /// Validate again on the UI thread: a queued show from an older result must
     /// not reopen the overlay over a new snip or after the user cancels it.
-    fn update_window(app: &AppHandle, event: &OcrEvent) {
+    fn update_window_on(
+        host: Arc<dyn CaptureHost>,
+        event: &OcrEvent,
+        ticket: Option<CaptureTicket>,
+    ) {
         let (id, stage) = (event.id, event.stage);
-        let window_app = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            let service = window_app.state::<OcrService>();
-            let sessions = service.sessions.lock().unwrap();
-            if !sessions
-                .latest
-                .as_ref()
-                .is_some_and(|latest| latest.id == id && latest.stage == stage)
-            {
-                return;
-            }
-            if stage == OcrStage::Cancelled {
-                crate::core::shell::hide_now(&window_app);
-            } else {
-                crate::core::shortcut::show_shell(&window_app);
-            }
-        });
+        let _ = post_capture_ui(
+            host,
+            Box::new(move |host| {
+                let control = host.region().control.lock().unwrap();
+                if !ticket.is_some_and(|ticket| {
+                    ticket.feature == CaptureFeature::Ocr
+                        && ticket.id == id
+                        && control.accepts(ticket)
+                }) {
+                    return;
+                }
+                let service = host.ocr();
+                let sessions = service.sessions.lock().unwrap();
+                if !sessions
+                    .latest
+                    .as_ref()
+                    .is_some_and(|latest| latest.id == id && latest.stage == stage)
+                {
+                    return;
+                }
+                drop(sessions);
+                drop(control);
+                if stage == OcrStage::Cancelled {
+                    host.hide_shell();
+                } else {
+                    host.show_shell();
+                }
+            }),
+        );
     }
 
     fn finish_error(&self, app: &AppHandle, mut event: OcrEvent, error: String) {
         eprintln!("[ocr] session={} failed: {error}", event.id);
-        let foreground = self.sessions.lock().unwrap().foreground.take();
-        if let Some(hwnd) = foreground {
-            PlatformWindow::restore_foreground_window(hwnd);
-        }
-        if event.mode == OcrMode::Search {
+        event.stage = OcrStage::Error;
+        event.error = Some(error);
+        let search = event.mode == OcrMode::Search;
+        if self.publish(app, event, true) && search {
             let _ = app.emit_to(
                 "shell",
                 "transportal://notice",
                 "未识别到文字，请重新框选。",
             );
         }
+    }
+
+    fn finish_error_on(&self, host: Arc<dyn CaptureHost>, mut event: OcrEvent, error: String) {
         event.stage = OcrStage::Error;
         event.error = Some(error);
-        self.publish(app, event, true);
+        let (foreground, ticket) = {
+            let control = host.region().control.lock().unwrap();
+            let Some(foreground) = self
+                .sessions
+                .lock()
+                .unwrap()
+                .update_with_foreground(event.clone())
+            else {
+                return;
+            };
+            (foreground, control.current)
+        };
+        if let Some(hwnd) = foreground {
+            host.restore_foreground(hwnd);
+        }
+        host.emit_ocr(&event);
+        if !matches!(event.mode, OcrMode::Silent | OcrMode::Search) {
+            Self::update_window_on(host.clone(), &event, ticket);
+        }
+        if event.mode == OcrMode::Search {
+            host.emit_notice("未识别到文字，请重新框选。");
+        }
     }
 
     /// Legacy path: wait for the image the system screenshot tool publishes.
@@ -732,7 +962,10 @@ impl OcrService {
         if !self.is_current(event.id) {
             return Ok(());
         }
-        crate::core::shell::hide_now(app);
+        let token = self.capture_cancel.lock().unwrap().clone();
+        if !self.prepare_external_capture(tauri_host(app), event.id, token)? {
+            return Ok(());
+        }
         if baseline == 0 {
             return Err("无法读取剪贴板版本，已停止截图识别以避免读取旧图片。".into());
         }
@@ -759,7 +992,7 @@ impl OcrService {
                             "[ocr] session={} cancelled after an unrelated clipboard update",
                             event.id
                         );
-                        self.cancel(app);
+                        self.cancel_owner_on(tauri_host(app), event.id);
                         return Ok(());
                     }
                     ClipboardOrigin::SnippingTool => {
@@ -892,6 +1125,25 @@ impl OcrService {
     fn recognize_image(
         &self,
         app: &AppHandle,
+        event: OcrEvent,
+        image: OcrImage<'_>,
+        image_revision: u32,
+        engine: Arc<dyn OcrEngine>,
+        language: Option<String>,
+    ) -> Result<(), String> {
+        self.recognize_image_on(
+            tauri_host(app),
+            event,
+            image,
+            image_revision,
+            engine,
+            language,
+        )
+    }
+
+    fn recognize_image_on(
+        &self,
+        host: Arc<dyn CaptureHost>,
         mut event: OcrEvent,
         image: OcrImage<'_>,
         image_revision: u32,
@@ -904,7 +1156,7 @@ impl OcrService {
             return Ok(());
         }
         event.stage = OcrStage::Recognizing;
-        self.publish(app, event.clone(), true);
+        self.publish_on(host.clone(), event.clone(), true);
         let start = Instant::now();
         let result = recognize_with_chinese_retry(engine.as_ref(), image, language.as_deref())?;
         event.elapsed_ms = Some(start.elapsed().as_millis() as u64);
@@ -925,6 +1177,7 @@ impl OcrService {
                 || event.mode == OcrMode::Silent
                 || event.mode == OcrMode::Search
             {
+                let app = host.native_app()?;
                 if event.mode == OcrMode::Silent || event.mode == OcrMode::Search {
                     match self.clipboard.write_text(app, &event.text) {
                         Ok(()) => event.copied = true,
@@ -947,6 +1200,7 @@ impl OcrService {
                 }
             }
             if event.mode == OcrMode::Search {
+                let app = host.native_app()?;
                 let clean_query = event
                     .text
                     .lines()
@@ -973,7 +1227,7 @@ impl OcrService {
             }
         };
         if let Some(hwnd) = foreground {
-            PlatformWindow::restore_foreground_window(hwnd);
+            host.restore_foreground(hwnd);
         }
         eprintln!(
             "[ocr] session={} engine={} language={} chars={} recognition_ms={}",
@@ -983,9 +1237,10 @@ impl OcrService {
             event.text.chars().count(),
             event.elapsed_ms.unwrap_or(0)
         );
-        let _ = app.emit_to("shell", OCR_EVENT, &event);
+        host.emit_ocr(&event);
         if event.mode != OcrMode::Silent && event.mode != OcrMode::Search {
-            Self::update_window(app, &event);
+            let ticket = host.region().control.lock().unwrap().current;
+            Self::update_window_on(host, &event, ticket);
         }
         Ok(())
     }
@@ -994,6 +1249,24 @@ impl OcrService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_error_does_not_take_the_new_sessions_foreground() {
+        let mut sessions = SessionState::default();
+        let mut old = sessions.begin(OcrMode::Search, "onnx").unwrap();
+        old.stage = OcrStage::Cancelled;
+        sessions.update(old.clone());
+        let current = sessions.begin(OcrMode::Card, "onnx").unwrap();
+        sessions.foreground = Some(42);
+        old.stage = OcrStage::Error;
+        assert_eq!(sessions.update_with_foreground(old), None);
+        assert_eq!(sessions.foreground, Some(42));
+        assert!(sessions.is_current(current.id));
+        let mut failed = current;
+        failed.stage = OcrStage::Error;
+        assert_eq!(sessions.update_with_foreground(failed), Some(Some(42)));
+        assert!(sessions.active.is_none());
+    }
 
     #[test]
     fn repeated_trigger_cannot_change_an_active_translation_to_text_only() {
