@@ -135,6 +135,7 @@ export const LookupCard: React.FC<LookupCardProps> = ({
     [t],
   );
   const popLookup = useAppStore((state) => state.popLookup);
+  const returnToCapture = useAppStore((state) => state.returnToCapture);
   const clearLookup = useAppStore((state) => state.clearLookup);
   const setDensity = useAppStore((state) => state.setDensity);
   const togglePinned = useAppStore((state) => state.togglePinned);
@@ -142,6 +143,8 @@ export const LookupCard: React.FC<LookupCardProps> = ({
   const exportTsv = useAppStore((state) => state.exportTsv);
   const autoPronounce = useAppStore((state) => state.autoPronounce);
   const ocr = useAppStore((state) => state.ocr);
+  const autoOcr = useAppStore((state) => state.autoOcr);
+  const hasCaptureParent = Boolean(ocr || autoOcr);
   const fontSize = useAppStore((state) => state.fontSize);
   const targetLanguage = useAppStore((state) => state.targetLanguage);
   const setTargetLanguage = useAppStore((state) => state.setTargetLanguage);
@@ -226,13 +229,15 @@ export const LookupCard: React.FC<LookupCardProps> = ({
   const handleBack = () => {
     if (total > 1) {
       popLookup();
+    } else if (hasCaptureParent) {
+      returnToCapture();
+      stopPronunciation();
+      setPlayingTarget(null);
     } else {
       clearLookup();
       stopPronunciation();
       setPlayingTarget(null);
-      if (!ocr) {
-        void dismissShell({ force: true, immediate: true });
-      }
+      void dismissShell({ force: true, immediate: true });
     }
   };
 
@@ -320,7 +325,7 @@ export const LookupCard: React.FC<LookupCardProps> = ({
         <p className="text-sm text-[var(--muted)]">{t('card.notFound')}</p>
       ) : (
         <p className="select-text text-sm leading-relaxed">
-          <InteractiveSentence sentence={node.translation} />
+          <InteractiveSentence as="span" sentence={node.translation} className="whitespace-pre-wrap" />
           {node.status === 'streaming' && (
             <span className="ml-0.5 inline-block h-3 w-1 animate-pulse bg-[var(--accent-b)] align-middle" />
           )}
@@ -354,8 +359,8 @@ export const LookupCard: React.FC<LookupCardProps> = ({
               <GripVertical className="h-3.5 w-3.5" />
             </div>
           )}
-          {(total > 1 || Boolean(ocr)) && (
-            <IconButton title={ocr && total === 1 ? t('card.backOcr') : t('card.back')} onClick={handleBack}>
+          {(total > 1 || hasCaptureParent) && (
+            <IconButton title={hasCaptureParent && total === 1 ? t('card.backOcr') : t('card.back')} onClick={handleBack}>
               <ChevronLeft className="h-4 w-4" />
             </IconButton>
           )}
@@ -484,7 +489,7 @@ export const LookupCard: React.FC<LookupCardProps> = ({
             <InteractiveSentence
               sentence={node.text}
               muted
-              className={cn("leading-relaxed text-[var(--text)]/90 flex-1 font-normal tracking-normal select-text", compact ? "text-[14px]" : "text-[15px]")}
+              className={cn("whitespace-pre-wrap leading-relaxed text-[var(--text)]/90 flex-1 font-normal tracking-normal select-text", compact ? "text-[14px]" : "text-[15px]")}
               currentWord={node.highlightWord}
             />
             <IconButton
@@ -514,6 +519,7 @@ export const LookupCard: React.FC<LookupCardProps> = ({
                   <InteractiveSentence
                     sentence={node.translation}
                     currentWord={node.highlightWord}
+                    className="whitespace-pre-wrap"
                   />
                   {node.status === 'streaming' && (
                     <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-[var(--accent-b)] align-middle" />
@@ -546,9 +552,15 @@ export const LookupCard: React.FC<LookupCardProps> = ({
               </div>
               {backTranslation.error ? (
                 <span className="text-rose-400">{backTranslation.error}</span>
+              ) : backTranslation.text ? (
+                <InteractiveSentence
+                  as="span"
+                  sentence={backTranslation.text}
+                  className="whitespace-pre-wrap text-xs text-[var(--text)]"
+                />
               ) : (
-                <span className="text-[var(--text)] select-text">
-                  {backTranslation.text || (backTranslation.loading ? t('card.backTranslating') : '')}
+                <span className="text-[var(--muted)]">
+                  {backTranslation.loading ? t('card.backTranslating') : ''}
                 </span>
               )}
             </div>
@@ -648,7 +660,7 @@ export const LookupCard: React.FC<LookupCardProps> = ({
                   <Pill tone="pos" className="shrink-0">
                     {def.pos}
                   </Pill>
-                  <span className="text-[var(--muted)]">{def.meanings.join(' ')}</span>
+                  <InteractiveSentence as="span" sentence={def.meanings.join(' ')} muted className="text-xs leading-snug text-[var(--muted)]" />
                 </div>
               ))}
             </div>

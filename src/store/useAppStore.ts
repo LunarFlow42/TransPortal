@@ -3,6 +3,7 @@ import { invoke, Channel } from '@tauri-apps/api/core';
 import { forgetScrollTops } from '../utils/scrollMemory';
 import { isNewOcrEvent } from '../utils/ocr';
 import { languageTagOf, resolveTargetLanguage } from '../utils/language';
+import { normalizeLookupWord } from '../utils/tokenize';
 import { saveSettings } from './persistence';
 import type {
   Density,
@@ -70,6 +71,13 @@ interface AppState {
   ocrPictureError: string | null;
   ocrPictureOriginal: boolean;
   ocrPictureDefaultView: 'translated' | 'original';
+  ocrCardTranslation: {
+    eventId: number;
+    text: string;
+    targetLang: string;
+    provider: ProviderType;
+    translatedText: string;
+  } | null;
   ocrTarget: string;
   autoOcr: MonitorUpdate | null;
   autoOcrRevision: number;
@@ -77,6 +85,7 @@ interface AppState {
   setOcrPictureOriginal: (original: boolean) => void;
   toggleOcrPictureOriginal: () => void;
   setOcrPictureDefaultView: (view: 'translated' | 'original') => void;
+  setOcrCardTranslation: (entry: AppState['ocrCardTranslation']) => void;
 
   // Provider & Config
   provider: ProviderType;
@@ -166,6 +175,7 @@ interface AppState {
   ) => Promise<void>;
   popLookup: () => void;
   popTo: (index: number) => void;
+  returnToCapture: () => void;
   clearLookup: () => void;
   setDensity: (density: Density) => void;
   patchNode: (id: number, patch: Partial<LookupNode>) => void;
@@ -178,7 +188,7 @@ interface AppState {
 
 /** Strip surrounding punctuation from a clicked token. */
 function cleanWord(raw: string): string {
-  return raw.replace(/^[^\w\s]+|[^\w\s]+$/g, '').trim();
+  return normalizeLookupWord(raw);
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -193,6 +203,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   ocrPictureError: null,
   ocrPictureOriginal: false,
   ocrPictureDefaultView: 'translated',
+  ocrCardTranslation: null,
   ocrTarget: 'zh-CN',
   autoOcr: null,
   autoOcrRevision: -1,
@@ -241,6 +252,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setOcrPictureOriginal: (ocrPictureOriginal) => set({ ocrPictureOriginal }),
   toggleOcrPictureOriginal: () => set((state) => ({ ocrPictureOriginal: !state.ocrPictureOriginal })),
   setOcrPictureDefaultView: (ocrPictureDefaultView) => set({ ocrPictureDefaultView }),
+  setOcrCardTranslation: (ocrCardTranslation) => set({ ocrCardTranslation }),
   setSearchEngine: (searchEngine) => set({ searchEngine }),
 
   setProvider: (provider) => set({ provider }),
@@ -541,14 +553,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ lastOcrEvent: event });
     if (event.stage === 'cancelled') {
       pictureRequest++;
-      set({ ocr: null, ocrPictureBusy: false, ocrPictureTranslation: null });
+      set({ ocr: null, ocrPictureBusy: false, ocrPictureTranslation: null, ocrCardTranslation: null });
       return;
     }
     if (event.stage === 'capturing') get().clearLookup();
     if (event.stage === 'ready' && (event.mode === 'picture' || (event.mode as string) === 'translate')) {
       if (event.picture) {
         const isOriginal = get().ocrPictureDefaultView === 'original';
-        set({ ocr: event, capture: null, errorMessage: null, ocrImageView: true, ocrPictureOriginal: isOriginal });
+        set({
+          ocr: event,
+          capture: null,
+          errorMessage: null,
+          ocrImageView: true,
+          ocrPictureOriginal: isOriginal,
+          ocrCardTranslation: null,
+        });
         void get().translateOcrPicture();
         return;
       }
@@ -557,7 +576,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (event.stage === 'ready' && event.mode === 'card') {
       const isOriginal = get().ocrPictureDefaultView === 'original';
-      set({ ocr: event, capture: null, errorMessage: null, ocrImageView: false, ocrPictureOriginal: isOriginal });
+      set({
+        ocr: event,
+        capture: null,
+        errorMessage: null,
+        ocrImageView: false,
+        ocrPictureOriginal: isOriginal,
+        ocrCardTranslation: null,
+      });
       return;
     }
     // Text-only OCR has no call into detect_intent, dictionary or providers.
@@ -585,7 +611,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   cancelOcr: () => {
     pictureRequest++;
     const isOriginal = get().ocrPictureDefaultView === 'original';
-    set({ ocrPictureBusy: false, ocrPictureOriginal: isOriginal });
+    set({ ocrPictureBusy: false, ocrPictureOriginal: isOriginal, ocrCardTranslation: null });
     const current = get().ocr;
     if (current) {
       set({ ocr: null, lastOcrEvent: { ...current, stage: 'cancelled' } });
@@ -777,6 +803,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     set(state => ({ lookupStack: state.lookupStack.slice(0, index + 1), backTranslation: null }));
   },
 
+  returnToCapture: () => {
+    lookupSession += 1;
+    backRequest++;
+    streamTokens.clear();
+    forgetScrollTops();
+    set({
+      lookupStack: [],
+      errorMessage: null,
+      backTranslation: null,
+    });
+  },
+
   clearLookup: () => {
     lookupSession += 1;
     pictureRequest++;
@@ -791,6 +829,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ocrPictureBusy: false,
       ocrPictureError: null,
       ocrPictureOriginal: isOriginal,
+      ocrCardTranslation: null,
       errorMessage: null,
       backTranslation: null,
     });

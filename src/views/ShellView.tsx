@@ -332,7 +332,15 @@ export const ShellView: React.FC = () => {
         return;
       }
 
-      if (!isEditing && !event.ctrlKey && !event.altKey && !event.metaKey && event.key === 'Tab' && store.ocr?.picture) {
+      if (
+        !isEditing &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        event.key === 'Tab' &&
+        store.lookupStack.length === 0 &&
+        (store.ocr?.picture || store.autoOcr?.frame?.picture)
+      ) {
         event.preventDefault();
         if (event.repeat) return;
         tabPressTimeRef.current = Date.now();
@@ -354,7 +362,20 @@ export const ShellView: React.FC = () => {
         return;
       }
 
-      if (((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') || (event.altKey && event.key === 'ArrowLeft')) {
+      if (event.altKey && event.key === 'ArrowLeft') {
+        event.preventDefault();
+        if (store.lookupStack.length > 1) {
+          store.popLookup();
+        } else if (store.lookupStack.length === 1 && (store.ocr || store.autoOcr)) {
+          store.returnToCapture();
+          stopPronunciation();
+        } else {
+          store.navigateHistory('prev');
+        }
+        return;
+      }
+
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p') {
         event.preventDefault();
         store.navigateHistory('prev');
         return;
@@ -372,24 +393,25 @@ export const ShellView: React.FC = () => {
           setDismissedShortcuts(issueKey);
           return;
         }
+        if (store.lookupStack.length > 0) {
+          if (store.lookupStack.length > 1) {
+            store.popLookup();
+          } else if (store.ocr || store.autoOcr) {
+            store.returnToCapture();
+            stopPronunciation();
+          } else {
+            store.clearLookup();
+            stopPronunciation();
+            void dismiss({ force: true });
+          }
+          return;
+        }
         if (store.autoOcr) {
           if (store.autoOcr.active) {
             void invoke('stop_auto_ocr', { discard: false });
           } else {
             void invoke('stop_auto_ocr', { discard: true });
             void dismiss({ force: true });
-          }
-          return;
-        }
-        if (store.lookupStack.length > 0) {
-          if (store.lookupStack.length > 1) {
-            store.popLookup();
-          } else {
-            store.clearLookup();
-            stopPronunciation();
-            if (!store.ocr) {
-              void dismiss({ force: true });
-            }
           }
           return;
         }
@@ -403,13 +425,7 @@ export const ShellView: React.FC = () => {
         return;
       }
 
-      if (event.altKey && event.key === 'ArrowLeft') {
-        if (store.lookupStack.length > 1) {
-          store.popLookup();
-        } else if (store.lookupStack.length === 1 && store.ocr) {
-          store.clearLookup();
-        }
-      }
+
     };
 
     const onKeyUp = (event: KeyboardEvent) => {
@@ -503,12 +519,12 @@ export const ShellView: React.FC = () => {
       {showShortcutNotice ? (
         <StartupShortcutNotice issues={shortcutIssues} retrying={shortcuts.retrying} error={shortcuts.error}
           onRetry={() => void shortcuts.retry()} onDismiss={() => setDismissedShortcuts(issueKey)} />
-      ) : autoOcr ? (
-        <AutoOcrPanel event={autoOcr} />
       ) : hasContent ? (
         <div ref={contentRef} className={cn('w-full', customSize && 'h-full flex flex-col')}>
           <LookupDeck fillHeight={Boolean(customSize)} />
         </div>
+      ) : autoOcr ? (
+        <AutoOcrPanel event={autoOcr} />
       ) : ocr ? (
         ocr.stage === 'ready' && ocr.mode === 'card' ? (
           <OcrCardView key={ocr.id} event={ocr} />

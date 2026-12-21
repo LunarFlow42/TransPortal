@@ -24,6 +24,7 @@ import { InteractiveSentence } from './InteractiveSentence';
 import { PictureExportActions } from './PictureExportActions';
 import { useAppStore } from '../store/useAppStore';
 import { useImageZoomPan } from '../hooks/useImageZoomPan';
+import { usePictureWordClick } from '../hooks/usePictureWordClick';
 import { saveSettings } from '../store/persistence';
 import { startWindowDrag } from '../utils/drag';
 import { openSettingsWindow } from '../utils/windows';
@@ -46,8 +47,17 @@ const TARGET_LANG_OPTIONS = [
 export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
   const { t } = useTranslation();
   const storeTargetLang = useAppStore((state) => state.ocrTarget || state.targetLanguage);
+  const cachedTranslation = useAppStore((state) => state.ocrCardTranslation);
   const [targetLang, setTargetLang] = useState<string>(storeTargetLang || 'zh-CN');
-  const [translation, setTranslation] = useState<string>('');
+  const [translation, setTranslation] = useState<string>(
+    cachedTranslation &&
+      cachedTranslation.eventId === event.id &&
+      cachedTranslation.text === event.text &&
+      cachedTranslation.targetLang === (storeTargetLang || 'zh-CN') &&
+      cachedTranslation.provider === useAppStore.getState().provider
+      ? cachedTranslation.translatedText
+      : '',
+  );
   const [translating, setTranslating] = useState<boolean>(false);
   const [translationError, setTranslationError] = useState<string | null>(null);
 
@@ -111,8 +121,18 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
   const setProvider = useAppStore((state) => state.setProvider);
   const openaiConfig = useAppStore((state) => state.openaiConfig);
 
-  const translateText = useCallback(async (textToTranslate: string, target: string) => {
+  const wordClick = usePictureWordClick({
+    canvasRef,
+    picture: event.picture,
+    translation: pictureTranslation,
+    showOriginal: ocrPictureOriginal,
+    isZoomed,
+    isZoomDragging,
+  });
+
+  const translateText = useCallback(async (textToTranslate: string, target: string, nextProvider?: ProviderType) => {
     if (!textToTranslate.trim()) return;
+    const activeProvider = nextProvider ?? provider;
     const request = ++translationRequest.current;
     setTranslating(true);
     setTranslation('');
@@ -120,23 +140,44 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
     try {
       const result = await invoke<TranslateResult>('translate_text', {
         query: { text: textToTranslate, target_lang: target },
-        provider,
-        openaiConfig: provider === 'openai' ? openaiConfig : null,
+        provider: activeProvider,
+        openaiConfig: activeProvider === 'openai' ? openaiConfig : null,
       });
-      if (request === translationRequest.current) setTranslation(result.translated_text);
+      if (request === translationRequest.current) {
+        setTranslation(result.translated_text);
+        useAppStore.getState().setOcrCardTranslation({
+          eventId: event.id,
+          text: textToTranslate,
+          targetLang: target,
+          provider: activeProvider,
+          translatedText: result.translated_text,
+        });
+      }
     } catch (err) {
       if (request === translationRequest.current) setTranslationError(String(err));
     } finally {
       if (request === translationRequest.current) setTranslating(false);
     }
-  }, [provider, openaiConfig]);
+  }, [event.id, provider, openaiConfig]);
 
   useEffect(() => {
-    if (event.text) {
-      void translateText(event.text, targetLang);
+    if (!event.text) return;
+    const cached = useAppStore.getState().ocrCardTranslation;
+    if (
+      cached &&
+      cached.eventId === event.id &&
+      cached.text === event.text &&
+      cached.targetLang === targetLang &&
+      cached.provider === provider
+    ) {
+      setTranslation(cached.translatedText);
+      setTranslationError(null);
+      setTranslating(false);
+      return;
     }
+    void translateText(event.text, targetLang);
     return () => { translationRequest.current++; };
-  }, [event.id, event.text, targetLang, translateText]);
+  }, [event.id, event.text, targetLang, provider, translateText]);
 
   useEffect(() => {
     if (!ocrPictureOriginal && !pictureTranslation && !pictureBusy && !pictureError && event.picture) {
@@ -259,7 +300,7 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
               const next = e.target.value as ProviderType;
               setProvider(next);
               void saveSettings({ provider: next });
-              void translateText(event.text, targetLang);
+              void translateText(event.text, targetLang, next);
             }}
             className="cursor-pointer rounded border border-[var(--stroke)] bg-[var(--surface-3)] px-1.5 py-0.5 text-[11px] font-mono text-[var(--muted)] hover:text-[var(--text)] focus-ring outline-none transition-colors"
             title="切换翻译引擎"
@@ -355,16 +396,29 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
             <div
               ref={zoomContainerRef}
               onWheel={onZoomWheel}
-              onMouseDown={onZoomMouseDown}
-              onMouseMove={onZoomMouseMove}
-              onMouseUp={onZoomMouseUp}
-              onMouseLeave={onZoomMouseLeave}
-              onDoubleClick={onZoomDoubleClick}
+              onMouseDown={(e) => { wordClick.onMouseDown(e); onZoomMouseDown(e); }}
+              onMouseMove={(e) => { onZoomMouseMove(e); wordClick.onMouseMove(e); }}
+              onMouseUp={(e) => { onZoomMouseUp(e); wordClick.onMouseUp(); }}
+              onMouseLeave={(e) => { onZoomMouseLeave(e); wordClick.onMouseLeave(); }}
+              onClick={wordClick.onClick}
+              onDoubleClick={(e) => { wordClick.cancelPendingClick(); onZoomDoubleClick(e); }}
               className={cn(
                 'relative flex-1 min-h-0 overflow-hidden rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--surface-2)]/60 flex items-center justify-center p-1.5 shadow-inner select-none',
-                isZoomDragging ? 'cursor-grabbing' : isZoomed ? 'cursor-grab' : 'cursor-zoom-in',
+                isZoomDragging
+                  ? 'cursor-grabbing'
+                  : wordClick.hoveredWord
+                    ? 'cursor-pointer'
+                    : isZoomed
+                      ? 'cursor-grab'
+                      : 'cursor-zoom-in',
               )}
-              title={isZoomed ? '滚轮缩放 · 拖拽平移 · 双击复位' : '滚轮放大 · 拖拽平移'}
+              title={
+                wordClick.hoveredWord
+                  ? `点击查词：${wordClick.hoveredWord}`
+                  : isZoomed
+                    ? '点击文字查词 · 滚轮缩放 · 拖拽平移 · 双击复位'
+                    : '点击文字查词 · 滚轮放大 · 拖拽平移'
+              }
             >
               <div
                 style={zoomTransformStyle}
@@ -380,13 +434,19 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
 
               {isZoomed && (
                 <div
-                  onClick={resetZoom}
+                  onClick={(e) => { e.stopPropagation(); resetZoom(); }}
                   title="点击一键复位，双击图片亦可复位"
                   className="absolute bottom-2 left-2 z-10 flex items-center gap-1 rounded bg-[var(--popover-bg)] px-1.5 py-0.5 shadow-md border border-[var(--stroke)] text-[10px] font-mono text-[var(--text)] hover:text-[var(--accent-b)] transition-colors cursor-pointer backdrop-blur-sm"
                 >
                   <ZoomIn className="h-3 w-3 text-[var(--accent-b)]" />
                   <span>{zoomPercent}</span>
                   <RotateCcw className="h-2.5 w-2.5 opacity-60 ml-0.5" />
+                </div>
+              )}
+
+              {wordClick.hoveredWord && !isZoomDragging && (
+                <div className="pointer-events-none absolute bottom-2 right-2 z-10 rounded bg-[var(--popover-bg)] px-2 py-0.5 shadow-md border border-[var(--stroke)] text-[10px] text-[var(--text)] backdrop-blur-sm">
+                  点击查词：<span className="font-semibold text-[var(--accent-b)]">{wordClick.hoveredWord}</span>
                 </div>
               )}
 
@@ -473,7 +533,7 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
             <div className="mt-1 min-h-[4rem] text-sm leading-relaxed text-[var(--text)] select-text">
               <InteractiveSentence
                 sentence={event.text}
-                className="leading-relaxed"
+                className="whitespace-pre-wrap leading-relaxed"
               />
             </div>
           </div>
@@ -539,9 +599,14 @@ export const OcrCardView: React.FC<{ event: OcrEvent }> = ({ event }) => {
                     重试
                   </Button>
                 </div>
+              ) : translation ? (
+                <InteractiveSentence
+                  sentence={translation}
+                  className="whitespace-pre-wrap text-[var(--text)] leading-relaxed"
+                />
               ) : (
-                <p className="whitespace-pre-wrap text-[var(--text)] leading-relaxed">
-                  {translation || '等待翻译结果…'}
+                <p className="whitespace-pre-wrap text-[var(--muted)] leading-relaxed">
+                  等待翻译结果…
                 </p>
               )}
             </div>

@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import { cn } from '../utils/cn';
-import { tokenizeSentence } from '../utils/tokenize';
+import { normalizeLookupWord, tokenizeSentence } from '../utils/tokenize';
 
 interface InteractiveSentenceProps {
   sentence: string;
@@ -10,6 +10,8 @@ interface InteractiveSentenceProps {
   className?: string;
   /** Render word tokens in the muted colour (used for the source snippet). */
   muted?: boolean;
+  /** Container tag; use `'span'` when nested inside an existing `<p>`. */
+  as?: 'p' | 'span' | 'div';
 }
 
 export const InteractiveSentence: React.FC<InteractiveSentenceProps> = ({
@@ -18,19 +20,16 @@ export const InteractiveSentence: React.FC<InteractiveSentenceProps> = ({
   onWordClick,
   className,
   muted = false,
+  as = 'p',
 }) => {
   const pushLookup = useAppStore((state) => state.pushLookup);
 
-  // Tokenize into ASCII words, punctuation, and whitespace. CJK text simply
-  // falls into the non-word runs and is rendered verbatim.
+  // Tokenize into clickable words, punctuation, and whitespace. CJK text
+  // stays in non-word runs and is rendered verbatim.
   const tokens = useMemo(() => tokenizeSentence(sentence), [sentence]);
 
-  const handleWordClick = (token: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    // A non-empty selection means the user is selecting/copying, not tapping.
-    if (window.getSelection()?.toString()) return;
-
-    const word = token.replace(/^[^\w]+|[^\w]+$/g, '').trim();
+  const activateWord = (token: string) => {
+    const word = normalizeLookupWord(token);
     if (!word) return;
 
     if (onWordClick) {
@@ -40,8 +39,36 @@ export const InteractiveSentence: React.FC<InteractiveSentenceProps> = ({
     }
   };
 
+  const handleWordClick = (token: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    // A non-empty selection means the user is selecting/copying, not tapping.
+    if (window.getSelection()?.toString()) return;
+    activateWord(token);
+  };
+
+  const handleWordKeyDown = (token: string, e: React.KeyboardEvent) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      activateWord(token);
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
+  const handleWordKeyUp = (token: string, e: React.KeyboardEvent) => {
+    if (e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      activateWord(token);
+    }
+  };
+
+  const Tag = as;
+
   return (
-    <p className={cn('select-text text-sm leading-relaxed tracking-normal', className)}>
+    <Tag className={cn('select-text text-sm leading-relaxed tracking-normal', className)}>
       {tokens.map((token, index) => {
         if (!token.isWord) {
           // Punctuation / whitespace / CJK runs: keep the inherited colour so
@@ -50,14 +77,19 @@ export const InteractiveSentence: React.FC<InteractiveSentenceProps> = ({
         }
 
         const isCurrent =
-          currentWord && token.text.toLowerCase() === currentWord.toLowerCase();
+          currentWord &&
+          normalizeLookupWord(token.text).toLowerCase() === normalizeLookupWord(currentWord).toLowerCase();
 
         return (
           <span
             key={index}
+            role="button"
+            tabIndex={0}
             onClick={(e) => handleWordClick(token.text, e)}
+            onKeyDown={(e) => handleWordKeyDown(token.text, e)}
+            onKeyUp={(e) => handleWordKeyUp(token.text, e)}
             className={cn(
-              'cursor-pointer transition-colors duration-150',
+              'cursor-pointer rounded-[2px] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--accent-b)] focus-visible:outline-offset-1',
               isCurrent
                 ? 'font-semibold text-[var(--accent-b)] underline decoration-[var(--accent-b)]/60 underline-offset-4'
                 : muted
@@ -69,6 +101,6 @@ export const InteractiveSentence: React.FC<InteractiveSentenceProps> = ({
           </span>
         );
       })}
-    </p>
+    </Tag>
   );
 };

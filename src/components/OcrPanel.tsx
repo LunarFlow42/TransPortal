@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { dismissShell } from '../hooks/useWindowAnimation';
-import { Check, Copy, Languages, LoaderCircle, Pin, ScanText, Settings, X } from 'lucide-react';
+import { Check, Copy, Languages, LoaderCircle, Pencil, Pin, ScanText, Settings, X } from 'lucide-react';
 import { Button, IconButton, Surface } from './ui';
+import { InteractiveSentence } from './InteractiveSentence';
 import { useAppStore } from '../store/useAppStore';
 import { startWindowDrag } from '../utils/drag';
 import { openSettingsWindow } from '../utils/windows';
@@ -11,6 +12,7 @@ import { PictureView } from './PictureView';
 
 export const OcrPanel: React.FC<{ event: OcrEvent }> = ({ event }) => {
   const [text, setText] = useState(event.text);
+  const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(event.copied);
   const [copyError, setCopyError] = useState(event.copy_error);
   const pinned = useAppStore((state) => state.pinned);
@@ -25,9 +27,10 @@ export const OcrPanel: React.FC<{ event: OcrEvent }> = ({ event }) => {
 
   useEffect(() => {
     setText(event.text);
+    setEditing(false);
     setCopied(event.copied);
     setCopyError(event.copy_error);
-  }, [event.text, event.copied, event.copy_error]);
+  }, [event.id, event.text, event.copied, event.copy_error]);
 
   const close = () => {
     useAppStore.getState().cancelOcr();
@@ -74,13 +77,33 @@ export const OcrPanel: React.FC<{ event: OcrEvent }> = ({ event }) => {
           onTranslate={(texts) => void useAppStore.getState().translateOcrPicture(texts)} />
       ) : ready ? (
         <>
-          <textarea
-            aria-label="识别文字，可编辑后复制或翻译"
-            value={text}
-            onChange={(event) => { setText(event.target.value); setCopied(false); }}
-            spellCheck={false}
-            className="focus-ring mt-3 h-48 w-full resize-none select-text rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--surface-2)] p-3 text-sm leading-relaxed text-[var(--text)]"
-          />
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            <span className="rounded bg-[var(--accent-b)]/10 px-1.5 py-0.5 text-[10px] text-[var(--accent-b)]">
+              {editing ? '编辑识别文字后可复制或翻译' : '点击单词即刻查词'}
+            </span>
+            <Button
+              size="sm"
+              variant={editing ? 'primary' : 'subtle'}
+              aria-pressed={editing}
+              onClick={() => setEditing((current) => !current)}
+            >
+              <Pencil className="h-3 w-3" />
+              {editing ? '完成编辑' : '编辑文字'}
+            </Button>
+          </div>
+          {editing ? (
+            <textarea
+              aria-label="识别文字，可编辑后复制或翻译"
+              value={text}
+              onChange={(event) => { setText(event.target.value); setCopied(false); }}
+              spellCheck={false}
+              className="focus-ring mt-2 h-44 w-full resize-none select-text rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--surface-2)] p-3 text-sm leading-relaxed text-[var(--text)]"
+            />
+          ) : (
+            <div className="mt-2 h-44 w-full overflow-y-auto select-text rounded-[var(--r-inner)] border border-[var(--stroke)] bg-[var(--surface-2)] p-3 text-sm leading-relaxed text-[var(--text)]">
+              <InteractiveSentence sentence={text} className="whitespace-pre-wrap leading-relaxed" />
+            </div>
+          )}
           <div className="mt-2 flex items-center justify-between gap-2">
             <span className="text-[10px] text-[var(--faint)]">
               {Array.from(text).length} 字符
